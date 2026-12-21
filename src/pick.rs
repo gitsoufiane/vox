@@ -23,16 +23,28 @@ pub fn select(title: &str, items: &[String], initial: usize) -> Result<Option<us
     write!(out, "\x1b[?25l")?;
     let mut state = State::new(items.to_vec(), initial);
     let mut lines = 0usize;
+    // A lone Esc has no byte after it. Poll stdin: on macOS poll() on a separate /dev/tty
+    // open returns POLLNVAL.
+    let mut more = || {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, 100 ms timeout.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+        ready > 0
+    };
     let result = (|| -> Result<Option<usize>> {
         loop {
-            let frame = state.render(title);
+            let frame = state.render(title, terminal_width());
             if lines > 0 {
                 move_to_top(&mut out, lines)?;
             }
             write!(out, "{frame}")?;
             out.flush()?;
             lines = frame.lines().count();
-            match read_key(&mut tty)? {
+            match read_key(&mut tty, &mut more)? {
                 Key::Up => state.move_by(-1),
                 Key::Down => state.move_by(1),
                 Key::Enter => return Ok(state.current()),
@@ -58,6 +70,22 @@ fn move_to_top(out: &mut impl Write, lines: usize) -> io::Result<()> {
         write!(out, "\x1b[{}A", lines - 1)?;
     }
     write!(out, "\x1b[J")
+}
+
+fn terminal_width() -> usize {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ fills `ws`; on failure it stays zeroed and we use 80.
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    if ok && ws.ws_col > 0 {
+        ws.ws_col as usize
+    } else {
+        80
+    }
+}
+
+/// Cut `s` to `width` characters, so no line wraps: wrapped lines break the redraw.
+fn fit(s: &str, width: usize) -> String {
+    s.chars().take(width.saturating_sub(1)).collect()
 }
 
 struct RawMode {
@@ -98,7 +126,8 @@ enum Key {
     Other,
 }
 
-fn read_key(r: &mut impl Read) -> Result<Key> {
+/// `more` says whether another byte is ready right now; it tells a lone Esc from Esc [ A.
+fn read_key(r: &mut impl Read, more: &mut impl FnMut() -> bool) -> Result<Key> {
     let mut b = [0u8; 1];
     if r.read(&mut b)? == 0 {
         return Ok(Key::Cancel);
@@ -109,36 +138,35 @@ fn read_key(r: &mut impl Read) -> Result<Key> {
         0x7f | 0x08 => Key::Backspace,
         0x10 => Key::Up,
         0x0e => Key::Down,
-        0x1b => read_escape(r)?,
+        0x1b => read_escape(r, more)?,
         c if c < 0x20 => Key::Other,
         c if c < 0x80 => Key::Char(c as char),
         first => Key::Char(read_utf8(first, r)?),
     })
 }
 
-fn read_escape(r: &mut impl Read) -> Result<Key> {
-    // A lone Esc has no byte after it; arrow keys send Esc [ A/B.
-    // Poll stdin: on macOS poll() on a separate /dev/tty open returns POLLNVAL.
-    let mut pfd = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    if unsafe { libc::poll(&mut pfd, 1, 100) } <= 0 {
+/// After Esc: arrow keys send `[A`/`[B` (or `OA`/`OB`); Delete and PageUp send `[3~`, `[5~`.
+/// Read the whole sequence, up to its final byte (0x40..=0x7e), so no byte leaks into the filter.
+fn read_escape(r: &mut impl Read, more: &mut impl FnMut() -> bool) -> Result<Key> {
+    if !more() {
         return Ok(Key::Cancel);
     }
     let mut b = [0u8; 1];
     if r.read(&mut b)? == 0 || !matches!(b[0], b'[' | b'O') {
         return Ok(Key::Other);
     }
-    if r.read(&mut b)? == 0 {
-        return Ok(Key::Other);
+    loop {
+        if r.read(&mut b)? == 0 {
+            return Ok(Key::Other);
+        }
+        if (0x40..=0x7e).contains(&b[0]) {
+            return Ok(match b[0] {
+                b'A' => Key::Up,
+                b'B' => Key::Down,
+                _ => Key::Other,
+            });
+        }
     }
-    Ok(match b[0] {
-        b'A' => Key::Up,
-        b'B' => Key::Down,
-        _ => Key::Other,
-    })
 }
 
 fn read_utf8(first: u8, r: &mut impl Read) -> Result<char> {
@@ -230,10 +258,13 @@ impl State {
         self.refilter(keep);
     }
 
-    fn render(&self, title: &str) -> String {
+    fn render(&self, title: &str, width: usize) -> String {
         let mut lines = vec![
-            format!("{title}  (↑↓ move · type to filter · Enter select · Esc cancel)"),
-            format!("filter: {}", self.query),
+            fit(
+                &format!("{title}  (↑↓ move · type to filter · Enter select · Esc cancel)"),
+                width,
+            ),
+            fit(&format!("filter: {}", self.query), width),
         ];
         if self.matches.is_empty() {
             lines.push("  (no match)".to_string());
@@ -241,7 +272,7 @@ impl State {
         }
         let end = (self.offset + ROWS).min(self.matches.len());
         for (pos, &idx) in self.matches[self.offset..end].iter().enumerate() {
-            let label = &self.items[idx];
+            let label = fit(&self.items[idx], width.saturating_sub(2));
             if self.offset + pos == self.selected {
                 lines.push(format!("❯ \x1b[7m{label}\x1b[0m"));
             } else {
@@ -311,13 +342,46 @@ mod tests {
         }
         assert_eq!(s.current(), Some(14));
         assert!(s.offset <= 14 && 14 < s.offset + ROWS);
-        let frame = s.render("Voice");
+        let frame = s.render("Voice", 80);
         assert!(frame.contains("❯ \x1b[7mv14"));
         assert!(frame.contains("15/25"));
     }
 
     #[test]
-    fn non_tty_setup_is_not_interactive() {
-        assert!(!is_interactive(), "cargo test stdin/stdout are pipes");
+    fn long_labels_are_cut_so_no_line_wraps() {
+        let s = State::new(vec!["x".repeat(200)], 0);
+        for line in s.render("Model", 40).lines() {
+            let visible = line.replace("\x1b[7m", "").replace("\x1b[0m", "");
+            assert!(visible.chars().count() < 40, "{visible}");
+        }
+    }
+
+    fn keys(bytes: &[u8], more: bool) -> Vec<String> {
+        let mut r = bytes;
+        let mut out = Vec::new();
+        while !r.is_empty() {
+            out.push(match read_key(&mut r, &mut || more).unwrap() {
+                Key::Up => "up".into(),
+                Key::Down => "down".into(),
+                Key::Enter => "enter".into(),
+                Key::Cancel => "cancel".into(),
+                Key::Backspace => "bs".into(),
+                Key::Char(c) => c.to_string(),
+                Key::Other => "other".into(),
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn escape_sequences_are_read_whole() {
+        assert_eq!(
+            keys(b"\x1b[A\x1b[B\x1bOA\r", true),
+            ["up", "down", "up", "enter"]
+        );
+        // Delete and PageUp end in '~', which must not reach the filter.
+        assert_eq!(keys(b"\x1b[3~\x1b[5~x", true), ["other", "other", "x"]);
+        assert_eq!(keys(b"\x1b", false), ["cancel"]);
+        assert_eq!(keys("é\x7f\x03".as_bytes(), true), ["é", "bs", "cancel"]);
     }
 }

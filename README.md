@@ -27,7 +27,7 @@ From a checkout: `cargo install --path . --locked`.
 Then, for any of these:
 
 ```bash
-vox install phonon                         # or kokoro; downloads the model
+vox install phonon                         # downloads the default model
 vox daemon install                          # start at login
 vox skill install                           # Pi agent skill, then /reload in Pi
 ```
@@ -36,7 +36,7 @@ Both packages build from source, so they need a Rust toolchain: Homebrew install
 
 The skill text lives in `skills/vox/SKILL.md` and is built into the binary. `vox skill install` writes it to `$PI_CODING_AGENT_DIR/skills/vox/` (default `~/.pi/agent`); run it again after you change the skill and rebuild.
 
-The first build downloads the prebuilt sherpa-onnx and piper-phonemize static libraries from their GitHub releases.
+The first build downloads the prebuilt sherpa-onnx and piper-phonemize static libraries from their GitHub releases. Those crates do not check a hash; the Homebrew formula pins the two archives with `resource` blocks and SHA-256, so a `brew install` build fails if either changes upstream.
 
 ## Use
 
@@ -65,20 +65,22 @@ vox status
 
 | id | size | notes |
 |----|------|-------|
-| `kokoro` | 334 MB | default, 54 voices, best quality |
+| `phonon` | 69 MB | default; [Gradium Phonon 31M](https://huggingface.co/gradium/phonon-31m-en), English, 31 voices (`default` plus the US and UK voices of `gradium/phonon-voices`), fastest |
+| `kokoro` | 334 MB | 54 voices in 9 languages |
 | `kokoro-int8` | 126 MB | smaller, about 4x slower on Apple CPUs |
 | `kitten-nano` | 30 MB | 8 English voices |
 | `kitten-mini` | 64 MB | 8 English voices |
 | `piper-lessac` | 20 MB | one voice, fastest |
 | `piper-ryan` | 33 MB | one male voice |
 | `supertonic` | 123 MB | 44.1 kHz, 10 numbered voices, English only in vox |
-| `phonon` | 69 MB | [Gradium Phonon 31M](https://huggingface.co/gradium/phonon-31m-en), English, 31 voices (`default` plus the US and UK voices of `gradium/phonon-voices`), about 30x real time |
+
+Every download is checked against a SHA-256 pinned in `src/catalog.rs` or `src/phonon.rs`, and a model counts as installed only after it is fully unpacked. A voice can be a name or its number from `vox voices`. `vox install <id>` also makes that model the default when the current default is not installed.
 
 Phonon runs through the [`ptts`](https://crates.io/crates/ptts) crate (q8 weights on the CPU), not sherpa-onnx. `vox install phonon` downloads pinned files from Hugging Face. Its speed setting is the model's `duration_delta`, which changes the rate less than other models: `-s 1.5` made one sentence about 10% shorter.
 
 The first letter of a Kokoro voice sets the pronunciation language (`a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese), the same mapping as upstream Kokoro. Japanese and Chinese go through eSpeak here, not misaki, so they are rougher.
 
-To add a model, add an entry to `MODELS` in `src/catalog.rs` with the release archive name. Kokoro, Kitten, Piper (VITS) and Supertonic layouts are supported.
+To add a model, add an entry to `MODELS` in `src/catalog.rs` with the release archive name and its SHA-256 (the `digest` of the asset in `gh api repos/k2-fsa/sherpa-onnx/releases/tags/tts-models`). Kokoro, Kitten, Piper (VITS) and Supertonic layouts are supported.
 
 ## Measured on an M4 Pro (`vox try`, one sentence, cold process)
 
@@ -107,4 +109,6 @@ The daemon registers two keys with the macOS Carbon hotkey API (`global-hotkey` 
 - Ctrl+Option+S: copy the selection in the front app and speak it.
 - Ctrl+Option+X: stop.
 
-Copying presses Cmd+C, which needs Accessibility access for the `vox` binary: System Settings > Privacy & Security > Accessibility. `vox hotkeys --speak ctrl+alt+r --stop ""` changes the keys (`""` turns one off); restart with `vox daemon install`.
+Copying presses Cmd+C, which needs Accessibility access for the `vox` binary: System Settings > Privacy & Security > Accessibility. Afterwards vox puts the clipboard back as it was, with every type (text, images, files). `vox hotkeys --speak ctrl+alt+r --stop ""` changes the keys (`""` turns one off); restart with `vox daemon install`.
+
+The daemon does not start when the default model is missing (it logs why and exits, so launchd does not retry). Run `vox use` to pick an installed model, then `vox daemon install`.

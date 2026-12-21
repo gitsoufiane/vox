@@ -14,7 +14,7 @@ use crate::catalog;
 use crate::engine::{Engine, Request};
 use crate::store::{self, Config};
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Msg {
     Say {
@@ -23,6 +23,7 @@ pub enum Msg {
         speed: Option<f32>,
         model: Option<String>,
         /// Reply only after the audio has finished playing.
+        #[serde(default)]
         wait: bool,
     },
     Stop,
@@ -42,7 +43,8 @@ struct Job {
     speed: Option<f32>,
     model: Option<String>,
     epoch: u64,
-    done: Option<Sender<Result<(), String>>>,
+    /// First message: the first audio chunk (or the final result). Second: the final result.
+    done: Sender<Result<(), String>>,
 }
 
 pub fn serve() -> Result<()> {
@@ -54,37 +56,38 @@ pub fn serve() -> Result<()> {
         eprintln!("vox daemon: already running at {}", sock.display());
         return Ok(());
     }
+    // Load before binding, so a failed load never leaves a socket nobody answers.
+    let engine = match Engine::load(cfg.model()?, cfg.threads) {
+        Ok(e) => e,
+        Err(e) => {
+            // Exit 0: retrying every 10 s cannot install the model. `vox use` fixes it.
+            eprintln!("vox daemon: {e:#}; not starting");
+            return Ok(());
+        }
+    };
     let _ = std::fs::remove_file(&sock);
     let listener =
         UnixListener::bind(&sock).with_context(|| format!("cannot bind {}", sock.display()))?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
-
-    let engine = Engine::load(cfg.model()?, cfg.threads)?;
     eprintln!(
         "vox daemon: {} loaded, listening on {}",
         engine.model.id,
         sock.display()
     );
 
+    let (tx, rx) = mpsc::channel::<Job>();
     let shared = Arc::new(Shared {
         cancel: Arc::new(AtomicU64::new(0)),
-        speaker: Arc::new(Speaker::open()?),
-        current: Arc::new(Mutex::new(engine.model.id.to_string())),
-        tx: Mutex::new(None),
+        speaker: Speaker::open()?,
+        current: Mutex::new(engine.model.id.to_string()),
+        tx,
         hotkeys: Mutex::new(String::new()),
     });
-    let (tx, rx) = mpsc::channel::<Job>();
-    *shared
-        .tx
-        .lock()
-        .map_err(|_| anyhow::anyhow!("lock poisoned"))? = Some(tx);
 
     {
-        let cancel = shared.cancel.clone();
-        let speaker = shared.speaker.clone();
-        let current = shared.current.clone();
+        let shared = shared.clone();
         let cfg = cfg.clone();
-        std::thread::spawn(move || worker(engine, cfg, rx, cancel, speaker, current));
+        std::thread::spawn(move || worker(engine, cfg, rx, &shared));
     }
 
     {
@@ -108,9 +111,9 @@ pub fn serve() -> Result<()> {
 
 pub struct Shared {
     cancel: Arc<AtomicU64>,
-    speaker: Arc<Speaker>,
-    current: Arc<Mutex<String>>,
-    tx: Mutex<Option<Sender<Job>>>,
+    speaker: Speaker,
+    current: Mutex<String>,
+    tx: Sender<Job>,
     pub hotkeys: Mutex<String>,
 }
 
@@ -130,21 +133,17 @@ impl Shared {
     ) -> Result<(u64, mpsc::Receiver<Result<(), String>>)> {
         let epoch = self.cancel.fetch_add(1, Ordering::SeqCst) + 1;
         self.speaker.stop();
-        let (dtx, drx) = mpsc::channel();
-        let tx = self
-            .tx
-            .lock()
-            .map_err(|_| anyhow::anyhow!("lock poisoned"))?
-            .clone()
-            .context("worker is not running")?;
-        tx.send(Job {
-            text,
-            voice,
-            speed,
-            model,
-            epoch,
-            done: Some(dtx),
-        })?;
+        let (done, drx) = mpsc::channel();
+        self.tx
+            .send(Job {
+                text,
+                voice,
+                speed,
+                model,
+                epoch,
+                done,
+            })
+            .context("the speech worker stopped")?;
         Ok((epoch, drx))
     }
 
@@ -155,7 +154,6 @@ impl Shared {
 }
 
 fn handle(conn: UnixStream, shared: &Shared) -> Result<()> {
-    let (cancel, speaker) = (&shared.cancel, &shared.speaker);
     let mut line = String::new();
     BufReader::new(&conn).read_line(&mut line)?;
     let reply = match serde_json::from_str::<Msg>(&line) {
@@ -175,7 +173,7 @@ fn handle(conn: UnixStream, shared: &Shared) -> Result<()> {
             msg: format!(
                 "model={} speaking={} hotkeys={}",
                 shared.current.lock().map(|c| c.clone()).unwrap_or_default(),
-                !speaker.is_idle(),
+                !shared.speaker.is_idle(),
                 shared.hotkeys.lock().map(|h| h.clone()).unwrap_or_default(),
             ),
         },
@@ -199,26 +197,21 @@ fn handle(conn: UnixStream, shared: &Shared) -> Result<()> {
             wait,
         }) => {
             let (epoch, drx) = shared.start(text, voice, speed, model)?;
-            // The first message arrives with the first audio chunk, or as the final result
-            // when the job fails, is cancelled, or has nothing to say.
             match drx.recv() {
                 Ok(Err(e)) => Reply { ok: false, msg: e },
                 _ if wait => {
-                    // The worker sends a second message when synthesis ends; it can be an error.
                     if let Ok(Err(e)) = drx.recv() {
                         return write_reply(&conn, &Reply { ok: false, msg: e });
                     }
-                    while !speaker.is_idle() && cancel.load(Ordering::SeqCst) == epoch {
+                    let current = || shared.cancel.load(Ordering::SeqCst) == epoch;
+                    // shortcut: rodio has no "drained" callback, so poll; 30 ms adds at most
+                    // that much to the reply after speech ends.
+                    while !shared.speaker.is_idle() && current() {
                         std::thread::sleep(Duration::from_millis(30));
                     }
-                    let msg = if cancel.load(Ordering::SeqCst) == epoch {
-                        "done"
-                    } else {
-                        "interrupted"
-                    };
                     Reply {
                         ok: true,
-                        msg: msg.into(),
+                        msg: if current() { "done" } else { "interrupted" }.into(),
                     }
                 }
                 _ => Reply {
@@ -236,16 +229,8 @@ fn write_reply(mut conn: &UnixStream, r: &Reply) -> Result<()> {
     Ok(())
 }
 
-fn worker(
-    mut engine: Engine,
-    cfg: Config,
-    rx: mpsc::Receiver<Job>,
-    cancel: Arc<AtomicU64>,
-    speaker: Arc<Speaker>,
-    current: Arc<Mutex<String>>,
-) {
-    for mut job in rx {
-        let done = job.done.take();
+fn worker(mut engine: Engine, cfg: Config, rx: mpsc::Receiver<Job>, shared: &Shared) {
+    for job in rx {
         let cfg = match Config::load() {
             Ok(c) => c,
             Err(e) => {
@@ -253,34 +238,17 @@ fn worker(
                 cfg.clone()
             }
         };
-        let result = run_job(
-            &mut engine,
-            &cfg,
-            &job,
-            &cancel,
-            &speaker,
-            &current,
-            done.as_ref(),
-        );
+        let result = run_job(&mut engine, &cfg, &job, shared);
         if let Err(e) = &result {
             eprintln!("vox daemon: {e:#}");
         }
-        if let Some(d) = done {
-            // The client may have gone away; nothing to report to then.
-            let _ = d.send(result.map_err(|e| format!("{e:#}")));
-        }
+        // The client may have gone away; nothing to report to then.
+        let _ = job.done.send(result.map_err(|e| format!("{e:#}")));
     }
 }
 
-fn run_job(
-    engine: &mut Engine,
-    cfg: &Config,
-    job: &Job,
-    cancel: &Arc<AtomicU64>,
-    speaker: &Speaker,
-    current: &Mutex<String>,
-    done: Option<&Sender<Result<(), String>>>,
-) -> Result<()> {
+fn run_job(engine: &mut Engine, cfg: &Config, job: &Job, shared: &Shared) -> Result<()> {
+    let cancel = &shared.cancel;
     if cancel.load(Ordering::SeqCst) != job.epoch {
         return Ok(());
     }
@@ -288,7 +256,7 @@ fn run_job(
     if wanted != engine.model.id {
         let m = catalog::find(wanted).with_context(|| format!("unknown model '{wanted}'"))?;
         *engine = Engine::load(m, cfg.threads)?;
-        if let Ok(mut c) = current.lock() {
+        if let Ok(mut c) = shared.current.lock() {
             *c = m.id.to_string();
         }
     }
@@ -309,17 +277,15 @@ fn run_job(
         cancel,
         job.epoch,
         |samples| {
-            speaker.push(samples, sr);
+            shared.speaker.push(samples, sr);
             // A stop between synth's cancel check and this push would leave old audio queued.
             if cancel.load(Ordering::SeqCst) != job.epoch {
-                speaker.stop();
+                shared.speaker.stop();
                 return;
             }
             if first {
                 first = false;
-                if let Some(d) = done {
-                    let _ = d.send(Ok(()));
-                }
+                let _ = job.done.send(Ok(()));
             }
         },
     )
@@ -336,4 +302,40 @@ pub fn send(msg: &Msg) -> Result<Option<Reply>> {
     Ok(Some(
         serde_json::from_str(&line).context("bad reply from daemon")?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An old daemon keeps running after `brew upgrade` until it restarts, so the wire
+    // format must stay readable in both directions.
+    #[test]
+    fn wire_format_is_stable() {
+        let say = Msg::Say {
+            text: "hi".into(),
+            voice: None,
+            speed: Some(1.5),
+            model: None,
+            wait: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&say).unwrap(),
+            r#"{"cmd":"say","text":"hi","voice":null,"speed":1.5,"model":null,"wait":true}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Msg>(r#"{"cmd":"say","text":"hi"}"#).unwrap(),
+            Msg::Say {
+                text: "hi".into(),
+                voice: None,
+                speed: None,
+                model: None,
+                wait: false
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<Msg>(r#"{"cmd":"stop"}"#).unwrap(),
+            Msg::Stop
+        );
+    }
 }

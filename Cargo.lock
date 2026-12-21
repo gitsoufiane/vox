@@ -2624,7 +2624,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bzip2 0.6.1",
@@ -2633,14 +2633,18 @@ dependencies = [
  "global-hotkey",
  "hound",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "objc2-application-services",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-foundation",
  "piper-phonemize",
  "ptts",
  "rodio",
  "serde",
  "serde_json",
+ "sha2",
  "sherpa-onnx",
  "tar",
  "ureq 3.6.0",

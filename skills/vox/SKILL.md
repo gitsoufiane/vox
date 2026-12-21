@@ -39,13 +39,12 @@ vox remove kokoro-int8
 vox status                          # config, daemon state, paths
 ```
 
-Catalog ids: `kokoro` (default, 54 voices, best quality), `kokoro-int8`, `kitten-nano`, `kitten-mini`, `piper-lessac`, `piper-ryan`, `supertonic` (44.1 kHz, numbered voices 0-9, English only in vox), `phonon` (Gradium Phonon 31M, English, about 30x real time, voices `default`, `Zoey`, `Hugh`, `Easton`, ... from `vox voices phonon`; `-s` changes its rate only a little). The first letter of a Kokoro voice picks the pronunciation language: `a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese (Japanese and Chinese use eSpeak, so they are rougher than upstream Kokoro). Models live in `~/Library/Application Support/vox/models`; config is `config.json` next to them.
+Catalog ids: `phonon` (default; Gradium Phonon 31M, English, fastest, voices `default`, `Zoey`, `Hugh`, `Easton`, ... from `vox voices phonon`; `-s` changes its rate only a little), `kokoro` (54 voices in 9 languages), `kokoro-int8`, `kitten-nano`, `kitten-mini`, `piper-lessac`, `piper-ryan`, `supertonic` (44.1 kHz, numbered voices 0-9, English only in vox). A voice can be a name or its number from `vox voices`. Every download is checked against a pinned SHA-256. `vox install <id>` also makes that model the default when the current default is not installed. The first letter of a Kokoro voice picks the pronunciation language: `a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese (Japanese and Chinese use eSpeak, so they are rougher than upstream Kokoro). Models live in `~/Library/Application Support/vox/models`; config is `config.json` next to them.
 
 ## Hotkey and other apps
 
 - Any app: select text, press Ctrl+Option+S; Ctrl+Option+X stops. The vox daemon registers these keys itself (no skhd). Copying the selection needs Accessibility access for the `vox` binary (`which vox`, for Homebrew `$(brew --prefix)/bin/vox`).
 - `vox hotkeys` shows the keys and opens the Accessibility pane. `vox hotkeys --speak ctrl+alt+r --stop ""` changes them (`""` turns one off); then run `vox daemon install` to restart the daemon.
-- Safari and other Cocoa apps: right-click → Services → Speak with Kokoro (calls `vox say`). Chrome does not pass selected text to macOS Services.
 
 ## Daemon
 
@@ -59,10 +58,11 @@ Log: `~/Library/Application Support/vox/daemon.log`. Without the daemon, `vox sa
 
 ## Pitfalls
 
-- `vox say --selection` and the speak hotkey press Cmd+C; the process that does it needs Accessibility access, otherwise it fails with a clear error. With no selection, the clipboard is put back and nothing is spoken.
+- `vox say --selection` and the speak hotkey press Cmd+C; the process that does it needs Accessibility access, otherwise it fails with a clear error. The clipboard is put back afterwards, with every type (text, images, files); with no selection nothing is spoken.
 - If a hotkey does nothing, another app may own the same keys: check `vox status` and `daemon.log` for `cannot register`, then pick other keys with `vox hotkeys`.
 - After editing this skill in the repository, run `vox skill install` again (the text is built into the binary), then `/reload` in Pi.
 - `kokoro-int8` is about 4x slower than `kokoro` on Apple CPUs (measured on an M4 Pro); prefer `kokoro`.
+- If the daemon is not running, check `daemon.log`: it does not start when the default model is missing. Run `vox use` to pick an installed one, then `vox daemon install`.
 - Exit code 1 with `unknown voice` or `not installed` means fix the argument or run `vox install <id>`; do not retry the same call.
 
 ## Verification

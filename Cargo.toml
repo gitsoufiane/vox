@@ -1,6 +1,6 @@
 [package]
 name = "vox"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Fast local text-to-speech CLI and daemon for macOS (sherpa-onnx)"
 license = "MIT"
@@ -13,14 +13,18 @@ dirs = "7.0.0"
 global-hotkey = "0.11.0"
 hound = "3.5.1"
 libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXUIElement"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFRunLoop"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 piper-phonemize = "1.6.1"
 ptts = { version = "=0.10.0", features = ["hf", "accelerate"] }
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11"
 sherpa-onnx = "2.0.4"
 tar = "0.4.47"
 ureq = "3.6.0"

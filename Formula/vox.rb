@@ -10,14 +10,35 @@ class Vox < Formula
   depends_on arch: :arm64
   depends_on :macos
 
+  # The sherpa-onnx and piper-phonemize build scripts download these without a hash check;
+  # pin them here and hand them over through the crates' *_ARCHIVE_DIR variables.
+  resource "sherpa-onnx" do
+    url "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-static-lib.tar.bz2"
+    sha256 "9ad41dac6b0dec78a6750a494eb596c9eadce91e0f232bfe1b361b1ced7cd25e"
+  end
+
+  resource "piper-phonemize" do
+    url "https://github.com/csukuangfj/piper-phonemize/releases/download/v1.6.1/piper-phonemize-v1.6.1-macos-arm64-static-lib.tar.bz2"
+    sha256 "8ca4b7ded6edfcfd96362cfe678cbb925ed040268b4af1fbf3e5591bbbc4dcfe"
+  end
+
   def install
+    archives = buildpath/"prebuilt"
+    archives.mkpath
+    # Homebrew already fetched and checked these; the build sandbox cannot fetch again.
+    %w[sherpa-onnx piper-phonemize].each do |name|
+      r = resource(name)
+      cp r.cached_download, archives/File.basename(r.url)
+    end
+    ENV["SHERPA_ONNX_ARCHIVE_DIR"] = archives
+    ENV["PIPER_PHONEMIZE_ARCHIVE_DIR"] = archives
     system "cargo", "install", *std_cargo_args
   end
 
   def caveats
     <<~EOS
       Then:
-        vox install phonon        # or kokoro; downloads the model
+        vox install phonon        # downloads the default model
         vox daemon install        # keep the model loaded, start at login
         vox skill install         # Pi agent skill
       The hotkeys need Accessibility access for:

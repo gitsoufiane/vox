@@ -9,7 +9,7 @@ mod pick;
 mod store;
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -160,7 +160,14 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             if let Some(path) = out {
-                return render_to_file(&text, voice.as_deref(), speed, model.as_deref(), &path);
+                let (mut all, mut rate) = (Vec::new(), 0);
+                synth_local(&text, voice.as_deref(), speed, model.as_deref(), |s, sr| {
+                    rate = sr;
+                    all.extend(s)
+                })?;
+                audio::write_wav(&path, &all, rate)?;
+                println!("{}", path.display());
+                return Ok(());
             }
             let msg = Msg::Say {
                 text: text.clone(),
@@ -172,7 +179,14 @@ fn run(cli: Cli) -> Result<()> {
             match daemon::send(&msg)? {
                 Some(r) if r.ok => Ok(()),
                 Some(r) => bail!("{}", r.msg),
-                None => speak_local(&text, voice.as_deref(), speed, model.as_deref()),
+                None => {
+                    let speaker = audio::Speaker::open()?;
+                    synth_local(&text, voice.as_deref(), speed, model.as_deref(), |s, sr| {
+                        speaker.push(s, sr)
+                    })?;
+                    speaker.wait();
+                    Ok(())
+                }
             }
         }
         Cmd::Stop => {
@@ -205,12 +219,7 @@ fn run(cli: Cli) -> Result<()> {
             let cfg = Config::load()?;
             println!("ID               SIZE  STATE      ABOUT");
             for m in MODELS {
-                let state = match (store::is_installed(m), m.id == cfg.model) {
-                    (true, true) => "default",
-                    (true, false) => "installed",
-                    (false, true) => "default*",
-                    (false, false) => "-",
-                };
+                let state = m.state(&cfg.model);
                 println!("{:<14} {:>4}MB  {:<10} {}", m.id, m.size_mb, state, m.about);
             }
             if !store::is_installed(cfg.model()?) {
@@ -222,12 +231,19 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Install { id } => {
-            let cfg = Config::load()?;
+            let mut cfg = Config::load()?;
             let Some(m) = pick_or_model(id, &cfg)? else {
                 return Ok(());
             };
             let p = store::install(m)?;
             println!("installed {} at {}", m.id, p.display());
+            // A missing default would make every `say` and the daemon fail.
+            if !store::is_installed(cfg.model()?) {
+                cfg.model = m.id.to_string();
+                cfg.voice = None;
+                cfg.save()?;
+                println!("default model is now {}", m.id);
+            }
             Ok(())
         }
         Cmd::Remove { id } => {
@@ -236,6 +252,9 @@ fn run(cli: Cli) -> Result<()> {
                 None => {
                     let installed: Vec<_> =
                         MODELS.iter().filter(|m| store::is_installed(m)).collect();
+                    if installed.is_empty() {
+                        bail!("no models are installed");
+                    }
                     if !pick::is_interactive() {
                         bail!("no model given; run `vox models`");
                     }
@@ -251,9 +270,15 @@ fn run(cli: Cli) -> Result<()> {
             };
             store::remove(m)?;
             println!("removed {}", m.id);
+            if m.id == Config::load()?.model {
+                println!("that was the default model; pick another with `vox use`");
+            }
             Ok(())
         }
         Cmd::Use { id, voice, speed } => {
+            if let Some(s) = speed {
+                Config::check_speed(s)?;
+            }
             let mut cfg = Config::load()?;
             let Some(m) = pick_or_model(id, &cfg)? else {
                 return Ok(());
@@ -265,8 +290,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             let voice = match voice {
                 Some(v) => {
-                    m.voice_id(&v)
-                        .with_context(|| format!("unknown voice '{v}' for {}", m.id))?;
+                    m.voice_index(&v)?;
                     Some(v)
                 }
                 None => {
@@ -297,7 +321,7 @@ fn run(cli: Cli) -> Result<()> {
                 cfg.voice = voice;
             }
             if let Some(s) = speed {
-                cfg.speed = Config::check_speed(s)?;
+                cfg.speed = s;
             }
             cfg.save()?;
             println!(
@@ -338,7 +362,7 @@ fn run(cli: Cli) -> Result<()> {
                 text.join(" ")
             };
             let t0 = Instant::now();
-            let engine = Engine::load(m, cfg.threads)?;
+            let mut engine = Engine::load(m, cfg.threads)?;
             let load = t0.elapsed();
             let speaker = audio::Speaker::open()?;
             let t1 = Instant::now();
@@ -474,13 +498,8 @@ fn pick_or_model(id: Option<String>, cfg: &Config) -> Result<Option<&'static cat
         let labels: Vec<String> = MODELS
             .iter()
             .map(|m| {
-                let state = match (store::is_installed(m), m.id == cfg.model) {
-                    (true, true) => "default",
-                    (true, false) => "installed",
-                    (false, true) => "default*",
-                    (false, false) => "-",
-                };
-                format!("{:<14} {:>4} MB  {:<9} {}", m.id, m.size_mb, state, m.about)
+                let state = m.state(&cfg.model);
+                format!("{:<12} {:>4} MB  {:<9} {}", m.id, m.size_mb, state, m.about)
             })
             .collect();
         let initial = MODELS.iter().position(|m| m.id == cfg.model).unwrap_or(0);
@@ -508,14 +527,16 @@ fn gather_text(args: Vec<String>, selection: bool) -> Result<String> {
         std::io::stdin().read_to_string(&mut s)?;
         return Ok(s);
     }
-    mac::pbpaste()
+    Ok(mac::clipboard_text())
 }
 
-fn speak_local(
+/// Synthesize in this process (no daemon); `sink` gets each chunk and the sample rate.
+fn synth_local(
     text: &str,
     voice: Option<&str>,
     speed: Option<f32>,
     model_id: Option<&str>,
+    mut sink: impl FnMut(Vec<f32>, u32),
 ) -> Result<()> {
     let cfg = Config::load()?;
     let m = match model_id {
@@ -527,55 +548,18 @@ fn speak_local(
     } else {
         None
     });
-    let engine = Engine::load(m, cfg.threads)?;
-    let speaker = audio::Speaker::open()?;
+    let mut engine = Engine::load(m, cfg.threads)?;
     let sr = engine.sample_rate();
     engine.synth(
         &Request {
             text,
             voice,
-            speed: speed.unwrap_or(cfg.speed),
+            speed: Config::check_speed(speed.unwrap_or(cfg.speed))?,
         },
         &Arc::new(AtomicU64::new(0)),
         0,
-        |s| speaker.push(s, sr),
-    )?;
-    speaker.wait();
-    Ok(())
-}
-
-fn render_to_file(
-    text: &str,
-    voice: Option<&str>,
-    speed: Option<f32>,
-    model_id: Option<&str>,
-    path: &std::path::Path,
-) -> Result<()> {
-    let cfg = Config::load()?;
-    let m = match model_id {
-        Some(id) => model(id)?,
-        None => cfg.model()?,
-    };
-    let voice = voice.or(if m.id == cfg.model {
-        cfg.voice.as_deref()
-    } else {
-        None
-    });
-    let engine = Engine::load(m, cfg.threads)?;
-    let mut all = Vec::new();
-    engine.synth(
-        &Request {
-            text,
-            voice,
-            speed: speed.unwrap_or(cfg.speed),
-        },
-        &Arc::new(AtomicU64::new(0)),
-        0,
-        |s| all.extend(s),
-    )?;
-    audio::write_wav(path, &all, engine.sample_rate())?;
-    println!("{}", path.display());
-    Ok(())
+        |s| sink(s, sr),
+    )
 }
 
 fn pi_agent_dir() -> Result<PathBuf> {
@@ -596,30 +580,42 @@ fn launchd_plist_path() -> Result<PathBuf> {
         .join(format!("{LAUNCHD_LABEL}.plist")))
 }
 
-fn launchd_install() -> Result<()> {
-    // Keep symlinks: with Homebrew this is /opt/homebrew/bin/vox, which survives `brew upgrade`.
-    let exe = std::env::current_exe()?;
-    let log = store::home().join("daemon.log");
-    std::fs::create_dir_all(store::home())?;
-    let plist = format!(
+fn launchd_plist(exe: &Path, log: &Path) -> String {
+    let (exe, log) = (
+        xml_escape(&exe.to_string_lossy()),
+        xml_escape(&log.to_string_lossy()),
+    );
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key><array><string>{}</string><string>daemon</string><string>run</string></array>
+  <key>ProgramArguments</key><array><string>{exe}</string><string>daemon</string><string>run</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Interactive</string>
-  <key>StandardErrorPath</key><string>{}</string>
-  <key>StandardOutPath</key><string>{}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+  <key>StandardOutPath</key><string>{log}</string>
 </dict>
 </plist>
-"#,
-        xml_escape(&exe.to_string_lossy()),
-        xml_escape(&log.to_string_lossy()),
-        xml_escape(&log.to_string_lossy()),
-    );
+"#
+    )
+}
+
+fn launchd_install() -> Result<()> {
+    let cfg = Config::load()?;
+    if !store::is_installed(cfg.model()?) {
+        bail!(
+            "the default model '{}' is not installed; run `vox use` first",
+            cfg.model
+        );
+    }
+    // Keep symlinks: with Homebrew this is /opt/homebrew/bin/vox, which survives `brew upgrade`.
+    let exe = std::env::current_exe()?;
+    let log = store::home().join("daemon.log");
+    std::fs::create_dir_all(store::home())?;
+    let plist = launchd_plist(&exe, &log);
     let path = launchd_plist_path()?;
     let domain = gui_domain()?;
     std::fs::create_dir_all(path.parent().context("bad plist path")?)?;
@@ -650,15 +646,8 @@ fn launchd_uninstall() -> Result<()> {
 }
 
 fn gui_domain() -> Result<String> {
-    let out = Command::new("id")
-        .arg("-u")
-        .output()
-        .context("cannot run id -u")?;
-    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if uid.is_empty() {
-        bail!("id -u returned nothing");
-    }
-    Ok(format!("gui/{uid}"))
+    // SAFETY: getuid has no arguments and cannot fail.
+    Ok(format!("gui/{}", unsafe { libc::getuid() }))
 }
 
 fn launchctl(args: &[&str]) -> Result<()> {
@@ -677,4 +666,23 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plist_escapes_paths_and_restarts_only_after_failure() {
+        let p = launchd_plist(Path::new("/a&b/vox"), Path::new("/l<og>"));
+        assert!(p.contains("<string>/a&amp;b/vox</string>"));
+        assert!(p.contains("<string>/l&lt;og&gt;</string>"));
+        assert!(p.contains("<key>SuccessfulExit</key><false/>"));
+    }
+
+    #[test]
+    fn npm_version_matches_cargo() {
+        let pkg: serde_json::Value = serde_json::from_str(include_str!("../package.json")).unwrap();
+        assert_eq!(pkg["version"], env!("CARGO_PKG_VERSION"));
+    }
 }

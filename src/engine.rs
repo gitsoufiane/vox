@@ -4,8 +4,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig};
 
-use std::sync::Mutex;
-
 use crate::catalog::{Family, Model};
 use crate::store;
 
@@ -16,7 +14,7 @@ pub struct Engine {
 
 enum Backend {
     Sherpa { tts: OfflineTts, lang: String },
-    Phonon(Mutex<crate::phonon::Phonon>),
+    Phonon(crate::phonon::Phonon),
 }
 
 pub struct Request<'a> {
@@ -40,7 +38,7 @@ impl Engine {
                 .with_context(|| format!("Phonon could not load {}", dir.display()))?;
             return Ok(Self {
                 model,
-                backend: Backend::Phonon(Mutex::new(p)),
+                backend: Backend::Phonon(p),
             });
         }
         let cfg = OfflineTtsConfig {
@@ -62,23 +60,17 @@ impl Engine {
     pub fn sample_rate(&self) -> u32 {
         match &self.backend {
             Backend::Sherpa { tts, .. } => tts.sample_rate() as u32,
-            Backend::Phonon(p) => p.lock().map(|p| p.sample_rate()).unwrap_or(24_000),
+            Backend::Phonon(p) => p.sample_rate(),
         }
     }
 
-    fn sid(&self, tts: &OfflineTts, voice: Option<&str>) -> Result<i32> {
-        let name = voice.unwrap_or(self.model.default_voice());
-        let sid = self.model.voice_id(name).with_context(|| {
-            format!(
-                "unknown voice '{name}' for {}; run `vox voices`",
-                self.model.id
-            )
-        })?;
+    fn sid_for(model: &Model, tts: &OfflineTts, voice: Option<&str>) -> Result<i32> {
+        let sid = model.voice_index(voice.unwrap_or(model.default_voice()))? as i32;
         let n = tts.num_speakers().max(1);
-        if sid < 0 || sid >= n {
+        if sid >= n {
             bail!(
                 "voice id {sid} is out of range: {} has {n} voices",
-                self.model.id
+                model.id
             );
         }
         Ok(sid)
@@ -87,20 +79,19 @@ impl Engine {
     /// Speak `req.text` sentence by sentence and pass each chunk of samples to `sink`.
     /// Stops early when `cancel` no longer equals `epoch`.
     pub fn synth(
-        &self,
+        &mut self,
         req: &Request,
         cancel: &Arc<AtomicU64>,
         epoch: u64,
         mut sink: impl FnMut(Vec<f32>),
     ) -> Result<()> {
-        let (tts, model_lang) = match &self.backend {
-            Backend::Sherpa { tts, lang } => (tts, lang),
+        let model = self.model;
+        let (tts, model_lang) = match &mut self.backend {
+            Backend::Sherpa { tts, lang } => (&*tts, &*lang),
             Backend::Phonon(p) => {
-                let mut p = p
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Phonon lock poisoned"))?;
                 p.set_speed(req.speed)?;
-                let voice = req.voice.unwrap_or(self.model.default_voice());
+                let index = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
+                let voice = model.voices[index];
                 for sentence in split_sentences(req.text) {
                     if cancel.load(Ordering::SeqCst) != epoch {
                         return Ok(());
@@ -110,25 +101,22 @@ impl Engine {
                 return Ok(());
             }
         };
-        let sid = self.sid(tts, req.voice)?;
-        let lang = match self.model.family {
-            Family::Kokoro => self
-                .model
+        let sid = Self::sid_for(model, tts, req.voice)?;
+        let lang = match model.family {
+            Family::Kokoro => model
                 .voices
                 .get(sid as usize)
                 .and_then(|v| kokoro_lang(v))
                 .unwrap_or(model_lang),
             _ => model_lang,
         };
-        let mut extra = None;
-        if self.model.family == Family::Supertonic {
-            extra = Some(std::iter::once(("lang".to_string(), serde_json::json!("en"))).collect());
-        }
+        let extra = (model.family == Family::Supertonic)
+            .then(|| [("lang".to_string(), serde_json::json!("en"))].into());
         for sentence in split_sentences(req.text) {
             if cancel.load(Ordering::SeqCst) != epoch {
                 return Ok(());
             }
-            let phonemes = if self.model.needs_phonemes() {
+            let phonemes = if model.needs_phonemes() {
                 let r = piper_phonemize::phonemize(&sentence, lang).context("phonemizer failed")?;
                 let v: Vec<Vec<i32>> = (0..r.num_sentences())
                     .filter_map(|i| r.get_phonemes(i))
@@ -160,7 +148,12 @@ impl Engine {
             match audio {
                 Some(a) if !a.samples().is_empty() => sink(a.samples().to_vec()),
                 Some(_) => {}
-                None => bail!("the model could not speak: {sentence:?}"),
+                // Not the text itself: it can be a selected secret, and errors reach daemon.log.
+                None => bail!(
+                    "{} could not speak a {}-character sentence",
+                    model.id,
+                    sentence.chars().count()
+                ),
             }
         }
         Ok(())
@@ -211,6 +204,10 @@ pub fn split_sentences(text: &str) -> Vec<String> {
             '。' | '！' | '？' => true,
             '!' | '?' | ';' => next_is_break,
             '.' => next_is_break && !ends_with_abbreviation(&cur),
+            // `He said "Stop." Then` ends after the closing quote or bracket.
+            '"' | '”' | '’' | '\'' | ')' => {
+                next_is_break && cur.chars().rev().nth(1).is_some_and(|p| ".!?".contains(p))
+            }
             _ => false,
         };
         if end || (len >= SOFT_MAX && c == ' ') || len >= HARD_MAX {
@@ -221,19 +218,22 @@ pub fn split_sentences(text: &str) -> Vec<String> {
     out
 }
 
-/// `cur` ends with '.'; true when the word before it is a title or an initial ("Dr.", "J.").
+/// `cur` ends with '.'; true for a title or initials: "Dr.", "J.", "U.S.", "e.g.".
+/// shortcut: "... in the U.S. Then" stays one chunk; that only delays the next audio.
 fn ends_with_abbreviation(cur: &str) -> bool {
-    const TITLES: &[&str] = &[
-        "mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr", "vs", "e.g", "i.e",
-    ];
+    const TITLES: &[&str] = &["mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr", "vs"];
     let word = cur[..cur.len() - 1]
         .rsplit(' ')
         .next()
         .unwrap_or("")
         .trim_start_matches(|c: char| !c.is_alphanumeric());
-    let mut it = word.chars();
-    let initial = matches!((it.next(), it.next()), (Some(c), None) if c.is_uppercase());
-    initial || TITLES.contains(&word.to_lowercase().as_str())
+    let initials = !word.is_empty()
+        && word.split('.').all(|part| {
+            let mut it = part.chars();
+            matches!((it.next(), it.next()), (Some(c), None) if c.is_alphabetic())
+        })
+        && (word.contains('.') || word.chars().all(char::is_uppercase));
+    initials || TITLES.contains(&word.to_lowercase().as_str())
 }
 
 fn flush(out: &mut Vec<String>, cur: &mut String, len: &mut usize) {
@@ -312,6 +312,22 @@ mod tests {
         assert_eq!(
             split_sentences("Dr. Smith met J. Doe. Then left."),
             vec!["Dr. Smith met J. Doe.", "Then left."]
+        );
+        assert_eq!(
+            split_sentences("The U.S. Army is here, e.g. today. Bye."),
+            vec!["The U.S. Army is here, e.g. today.", "Bye."]
+        );
+    }
+
+    #[test]
+    fn splits_after_closing_quote() {
+        assert_eq!(
+            split_sentences("He said \"Stop.\" Then he left. (See this.) Ok."),
+            vec!["He said \"Stop.\"", "Then he left.", "(See this.)", "Ok."]
+        );
+        assert_eq!(
+            split_sentences("It's \"fine\" here."),
+            vec!["It's \"fine\" here."]
         );
     }
 
