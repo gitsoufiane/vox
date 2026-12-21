@@ -51,10 +51,15 @@ vox stop
 
 vox models                      # catalog and state
 vox try supertonic              # download, speak a test line, print timing
+vox use                         # pick the model and voice from a list
 vox use kokoro -v af_bella -s 1.1
+vox install                     # pick a model to download
+vox remove                      # pick an installed model to delete
 vox voices
 vox status
 ```
+
+`vox use`, `vox install`, `vox remove`, and `vox try` open a picker when you leave out the model id and run in a terminal: arrow keys move, typing filters, Enter selects, Esc cancels. When stdin or stdout is not a terminal (scripts, pipes), pass the id as an argument.
 
 ## Models
 

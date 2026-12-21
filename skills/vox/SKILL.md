@@ -33,6 +33,7 @@ vox models                          # catalog, size, installed, default
 vox install supertonic              # download from the k2-fsa sherpa-onnx release
 vox try kitten-mini                 # download if needed, speak a test line, print timing
 vox use kokoro -v af_bella -s 1.1   # set default model, voice, speed (daemon picks it up)
+vox use                             # in a terminal: pick the model and voice from a list
 vox voices [model]                  # voice names and ids
 vox remove kokoro-int8
 vox status                          # config, daemon state, paths

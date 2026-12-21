@@ -5,6 +5,7 @@ mod engine;
 mod hotkeys;
 mod mac;
 mod phonon;
+mod pick;
 mod store;
 
 use std::io::{IsTerminal, Read};
@@ -59,12 +60,20 @@ enum Cmd {
         json: bool,
     },
     /// Download a model.
-    Install { id: String },
+    Install {
+        /// Model id; omit to pick from a list.
+        id: Option<String>,
+    },
     /// Delete a downloaded model.
-    Remove { id: String },
+    Remove {
+        /// Model id; omit to pick from a list.
+        id: Option<String>,
+    },
     /// Set the default model, and optionally the voice and speed.
+    /// With no id, pick the model and voice from a list.
     Use {
-        id: String,
+        /// Model id; omit to pick from a list.
+        id: Option<String>,
         #[arg(short, long)]
         voice: Option<String>,
         #[arg(short, long)]
@@ -74,7 +83,8 @@ enum Cmd {
     Voices { id: Option<String> },
     /// Speak one sentence with a model and print timing.
     Try {
-        id: String,
+        /// Model id; omit to pick from a list.
+        id: Option<String>,
         #[arg(short, long)]
         voice: Option<String>,
         text: Vec<String>,
@@ -212,27 +222,73 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Install { id } => {
-            let m = model(&id)?;
+            let cfg = Config::load()?;
+            let Some(m) = pick_or_model(id, &cfg)? else {
+                return Ok(());
+            };
             let p = store::install(m)?;
             println!("installed {} at {}", m.id, p.display());
             Ok(())
         }
         Cmd::Remove { id } => {
-            let m = model(&id)?;
+            let m = match id {
+                Some(id) => model(&id)?,
+                None => {
+                    let installed: Vec<_> =
+                        MODELS.iter().filter(|m| store::is_installed(m)).collect();
+                    if !pick::is_interactive() {
+                        bail!("no model given; run `vox models`");
+                    }
+                    let labels: Vec<String> = installed
+                        .iter()
+                        .map(|m| format!("{:<14} {:>4} MB  {}", m.id, m.size_mb, m.about))
+                        .collect();
+                    let Some(i) = pick::select("Remove model", &labels, 0)? else {
+                        return Ok(());
+                    };
+                    installed[i]
+                }
+            };
             store::remove(m)?;
             println!("removed {}", m.id);
             Ok(())
         }
         Cmd::Use { id, voice, speed } => {
-            let m = model(&id)?;
-            if let Some(v) = &voice {
-                m.voice_id(v)
-                    .with_context(|| format!("unknown voice '{v}' for {}", m.id))?;
-            }
+            let mut cfg = Config::load()?;
+            let Some(m) = pick_or_model(id, &cfg)? else {
+                return Ok(());
+            };
+            let current_voice = if m.id == cfg.model {
+                cfg.voice.clone()
+            } else {
+                None
+            };
+            let voice = match voice {
+                Some(v) => {
+                    m.voice_id(&v)
+                        .with_context(|| format!("unknown voice '{v}' for {}", m.id))?;
+                    Some(v)
+                }
+                None => {
+                    let choices = m.voice_names();
+                    if choices.is_empty() || !pick::is_interactive() {
+                        current_voice
+                    } else {
+                        let initial = current_voice
+                            .as_ref()
+                            .and_then(|c| choices.iter().position(|n| n == c))
+                            .or_else(|| choices.iter().position(|n| n == m.default_voice()))
+                            .unwrap_or(0);
+                        match pick::select(&format!("Voice ({})", m.id), &choices, initial)? {
+                            Some(i) => Some(choices[i].clone()),
+                            None => return Ok(()),
+                        }
+                    }
+                }
+            };
             if !store::is_installed(m) {
                 store::install(m)?;
             }
-            let mut cfg = Config::load()?;
             if cfg.model != m.id {
                 cfg.voice = None;
             }
@@ -269,7 +325,10 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Try { id, voice, text } => {
-            let m = model(&id)?;
+            let cfg = Config::load()?;
+            let Some(m) = pick_or_model(id, &cfg)? else {
+                return Ok(());
+            };
             if !store::is_installed(m) {
                 store::install(m)?;
             }
@@ -278,7 +337,6 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 text.join(" ")
             };
-            let cfg = Config::load()?;
             let t0 = Instant::now();
             let engine = Engine::load(m, cfg.threads)?;
             let load = t0.elapsed();
@@ -405,6 +463,30 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
     }
+}
+
+/// A model from `id`, or a picker when no id is given and the terminal is interactive.
+fn pick_or_model(id: Option<String>, cfg: &Config) -> Result<Option<&'static catalog::Model>> {
+    let Some(id) = id else {
+        if !pick::is_interactive() {
+            bail!("no model given; run `vox models` and pass an id, e.g. `vox use kokoro`");
+        }
+        let labels: Vec<String> = MODELS
+            .iter()
+            .map(|m| {
+                let state = match (store::is_installed(m), m.id == cfg.model) {
+                    (true, true) => "default",
+                    (true, false) => "installed",
+                    (false, true) => "default*",
+                    (false, false) => "-",
+                };
+                format!("{:<14} {:>4} MB  {:<9} {}", m.id, m.size_mb, state, m.about)
+            })
+            .collect();
+        let initial = MODELS.iter().position(|m| m.id == cfg.model).unwrap_or(0);
+        return Ok(pick::select("Model", &labels, initial)?.map(|i| &MODELS[i]));
+    };
+    model(&id).map(Some)
 }
 
 fn model(id: &str) -> Result<&'static catalog::Model> {

@@ -50,6 +50,17 @@ impl Model {
         }
     }
 
+    /// Voice names to offer in the picker. Empty when the model has one fixed voice.
+    pub fn voice_names(&self) -> Vec<String> {
+        if !self.voices.is_empty() {
+            return self.voices.iter().map(|v| v.to_string()).collect();
+        }
+        if self.family == Family::Supertonic {
+            return (0..10).map(|i| i.to_string()).collect();
+        }
+        Vec::new()
+    }
+
     /// Kokoro, Kitten and Piper read phonemes; Supertonic reads raw text.
     pub fn needs_phonemes(&self) -> bool {
         !matches!(self.family, Family::Supertonic | Family::Phonon)
@@ -269,6 +280,14 @@ mod tests {
             );
             assert_eq!(find(m.id).unwrap().archive, m.archive);
         }
+    }
+
+    #[test]
+    fn voice_names_cover_every_model_family() {
+        assert_eq!(find("kokoro").unwrap().voice_names().len(), 54);
+        assert_eq!(find("phonon").unwrap().voice_names().len(), 31);
+        assert_eq!(find("supertonic").unwrap().voice_names().len(), 10);
+        assert!(find("piper-lessac").unwrap().voice_names().is_empty());
     }
 
     #[test]
