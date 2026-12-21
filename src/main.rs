@@ -515,7 +515,8 @@ fn launchd_plist_path() -> Result<PathBuf> {
 }
 
 fn launchd_install() -> Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    // Keep symlinks: with Homebrew this is /opt/homebrew/bin/vox, which survives `brew upgrade`.
+    let exe = std::env::current_exe()?;
     let log = store::home().join("daemon.log");
     std::fs::create_dir_all(store::home())?;
     let plist = format!(
