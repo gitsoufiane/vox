@@ -1,9 +1,9 @@
 class Vox < Formula
   desc "Fast local text-to-speech CLI and daemon for macOS"
   homepage "https://github.com/gitsoufiane/vox"
-  license "MIT"
   url "https://github.com/gitsoufiane/vox/archive/refs/tags/v0.1.0.tar.gz"
   sha256 "f483ac9b0948055c6874a4028a15920b69586c9c9299bd92248a0073d34eaec2"
+  license "MIT"
   head "https://github.com/gitsoufiane/vox.git", branch: "master"
 
   depends_on "rust" => :build
