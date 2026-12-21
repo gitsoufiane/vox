@@ -370,7 +370,7 @@ fn run(cli: Cli) -> Result<()> {
             println!(
                 "The daemon needs Accessibility access to copy the selection.\n\
                  Add {} in System Settings > Privacy & Security > Accessibility.",
-                std::env::current_exe()?.canonicalize()?.display()
+                std::env::current_exe()?.display()
             );
             if !changed {
                 mac::open_accessibility_settings()?;
