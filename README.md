@@ -1,0 +1,84 @@
+# vox
+
+Fast local text-to-speech for macOS. One Rust binary, offline after the first model download.
+
+- Engine: [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 2.0.4, ONNX Runtime linked in statically.
+- Words outside the model lexicon: [piper-phonemize](https://crates.io/crates/piper-phonemize) (eSpeak NG, data embedded).
+- Models: from the official `tts-models` release of sherpa-onnx.
+- Daemon: keeps the model loaded and plays audio while later sentences are still generated.
+
+## Install
+
+```bash
+cargo install --path . --locked
+ln -sf ~/.cargo/bin/vox ~/.local/bin/vox   # if ~/.cargo/bin is not on PATH
+vox install kokoro
+vox daemon install                          # start at login
+vox skill install                           # Pi agent skill, then /reload in Pi
+```
+
+The skill text lives in `skills/vox/SKILL.md` and is built into the binary. `vox skill install` writes it to `$PI_CODING_AGENT_DIR/skills/vox/` (default `~/.pi/agent`); run it again after you change the skill and rebuild.
+
+The first build downloads the prebuilt sherpa-onnx and piper-phonemize static libraries from their GitHub releases.
+
+## Use
+
+```bash
+vox say "Hello there."
+echo "From stdin" | vox say
+vox say                         # clipboard
+vox say --selection --no-wait   # copy the front app's selection, then speak
+vox hotkeys                     # show global keys, open the Accessibility pane
+vox say -o out.wav "To a file"
+vox stop
+
+vox models                      # catalog and state
+vox try supertonic              # download, speak a test line, print timing
+vox use kokoro -v af_bella -s 1.1
+vox voices
+vox status
+```
+
+## Models
+
+| id | size | notes |
+|----|------|-------|
+| `kokoro` | 334 MB | default, 54 voices, best quality |
+| `kokoro-int8` | 126 MB | smaller, about 4x slower on Apple CPUs |
+| `kitten-nano` | 30 MB | 8 English voices |
+| `kitten-mini` | 64 MB | 8 English voices |
+| `piper-lessac` | 20 MB | one voice, fastest |
+| `piper-ryan` | 33 MB | one male voice |
+| `supertonic` | 123 MB | 44.1 kHz, 10 numbered voices, English only in vox |
+
+The first letter of a Kokoro voice sets the pronunciation language (`a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese), the same mapping as upstream Kokoro. Japanese and Chinese go through eSpeak here, not misaki, so they are rougher.
+
+To add a model, add an entry to `MODELS` in `src/catalog.rs` with the release archive name. Kokoro, Kitten, Piper (VITS) and Supertonic layouts are supported.
+
+## Measured on an M4 Pro (`vox try`, one sentence, cold process)
+
+| model | load | first audio | speed |
+|-------|------|-------------|-------|
+| kokoro | 0.31 s | 0.22 s | 7x real time |
+| piper-lessac | 0.49 s | 0.14 s | 9x |
+| supertonic | 0.24 s | 0.27 s | 8x |
+| kitten-nano | 0.25 s | 0.42 s | 5x |
+| kitten-mini | 0.23 s | 0.55 s | 3x |
+
+With the daemon running, `vox say --no-wait` returns after about 0.3 s, when the first sentence is queued.
+
+## Files
+
+- Models and config: `~/Library/Application Support/vox` (override with `VOX_HOME`).
+- Socket: `vox.sock` in the same folder, mode 0600.
+- Daemon log: `daemon.log` in the same folder.
+- Launch agent: `~/Library/LaunchAgents/dev.vox.daemon.plist`.
+
+## Global hotkeys
+
+The daemon registers two keys with the macOS Carbon hotkey API (`global-hotkey` crate), so no extra tool is needed:
+
+- Ctrl+Option+S: copy the selection in the front app and speak it.
+- Ctrl+Option+X: stop.
+
+Copying presses Cmd+C, which needs Accessibility access for the `vox` binary: System Settings > Privacy & Security > Accessibility. `vox hotkeys --speak ctrl+alt+r --stop ""` changes the keys (`""` turns one off); restart with `vox daemon install`.
