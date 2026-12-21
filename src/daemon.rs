@@ -105,7 +105,7 @@ pub fn serve() -> Result<()> {
         });
     }
 
-    // Carbon hotkeys fire only on the main thread while its run loop runs.
+    // Carbon hotkeys fire only on the main thread while its app event loop runs.
     crate::hotkeys::run_main_loop(&cfg, shared)
 }
 

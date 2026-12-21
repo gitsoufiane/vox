@@ -1,6 +1,6 @@
 [package]
 name = "vox"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Fast local text-to-speech CLI and daemon for macOS (sherpa-onnx)"
 license = "MIT"
@@ -14,9 +14,8 @@ global-hotkey = "0.11.0"
 hound = "3.5.1"
 libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication"] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXUIElement"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFRunLoop"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 piper-phonemize = "1.6.1"

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use objc2_core_foundation::CFRunLoop;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
 use crate::daemon::Shared;
 use crate::mac;
@@ -20,8 +21,12 @@ pub fn parse(spec: &str) -> Result<Option<HotKey>> {
         .with_context(|| format!("bad hotkey '{spec}'; use a form like ctrl+alt+s"))
 }
 
-/// Register the hotkeys on the main thread and run its run loop forever.
+/// Register the hotkeys on the main thread and run the app event loop forever.
 pub fn run_main_loop(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
+    let mtm = MainThreadMarker::new().context("the hotkey loop must run on the main thread")?;
+    // Carbon hotkey events arrive through the NSApplication event loop; a bare CFRunLoop never gets them.
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let manager = GlobalHotKeyManager::new().context("cannot start the hotkey manager")?;
     let speak = register(&manager, "speak", &cfg.hotkey_speak);
     let stop = register(&manager, "stop", &cfg.hotkey_stop);
@@ -74,7 +79,7 @@ pub fn run_main_loop(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
         }
     }));
 
-    CFRunLoop::run();
+    app.run();
     drop(manager);
     Ok(())
 }
