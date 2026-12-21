@@ -13,6 +13,8 @@ pub enum Family {
     Kitten,
     Piper,
     Supertonic,
+    /// Gradium Phonon through the `ptts` crate, files from Hugging Face (see `phonon.rs`).
+    Phonon,
 }
 
 pub struct Model {
@@ -43,13 +45,14 @@ impl Model {
     pub fn default_voice(&self) -> &'static str {
         match self.family {
             Family::Kokoro => "af_heart",
+            Family::Phonon => "default",
             _ => self.voices.first().copied().unwrap_or("0"),
         }
     }
 
     /// Kokoro, Kitten and Piper read phonemes; Supertonic reads raw text.
     pub fn needs_phonemes(&self) -> bool {
-        self.family != Family::Supertonic
+        !matches!(self.family, Family::Supertonic | Family::Phonon)
     }
 
     pub fn engine_config(&self, dir: &Path, threads: i32) -> OfflineTtsModelConfig {
@@ -105,6 +108,7 @@ impl Model {
                     voice_style: f("voice.bin"),
                 }
             }
+            Family::Phonon => unreachable!("Phonon models load through phonon.rs"),
         }
         m
     }
@@ -236,6 +240,14 @@ pub const MODELS: &[Model] = &[
         size_mb: 123,
         about: "Supertonic 3 int8, 44.1 kHz, 10 voices, English only in vox",
         voices: &[],
+    },
+    Model {
+        id: "phonon",
+        archive: "phonon-31m-en",
+        family: Family::Phonon,
+        size_mb: 74,
+        about: "Gradium Phonon 31M, English, 31 voices, about 30x real time",
+        voices: crate::phonon::VOICE_NAMES,
     },
 ];
 

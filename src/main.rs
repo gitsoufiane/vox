@@ -4,6 +4,7 @@ mod daemon;
 mod engine;
 mod hotkeys;
 mod mac;
+mod phonon;
 mod store;
 
 use std::io::{IsTerminal, Read};
@@ -52,7 +53,11 @@ enum Cmd {
     /// Stop the current speech.
     Stop,
     /// List models in the catalog and which are installed.
-    Models,
+    Models {
+        /// Print JSON: id, about, size_mb, installed, default, voices.
+        #[arg(long)]
+        json: bool,
+    },
     /// Download a model.
     Install { id: String },
     /// Delete a downloaded model.
@@ -167,7 +172,26 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Models => {
+        Cmd::Models { json: true } => {
+            let cfg = Config::load()?;
+            let list: Vec<_> = MODELS
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id,
+                        "about": m.about,
+                        "size_mb": m.size_mb,
+                        "installed": store::is_installed(m),
+                        "default": m.id == cfg.model,
+                        "default_voice": m.default_voice(),
+                        "voices": m.voices,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&list)?);
+            Ok(())
+        }
+        Cmd::Models { json: false } => {
             let cfg = Config::load()?;
             println!("ID               SIZE  STATE      ABOUT");
             for m in MODELS {

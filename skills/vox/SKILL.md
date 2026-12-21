@@ -1,11 +1,11 @@
 ---
 name: vox
-description: Speak text aloud on this Mac with vox, a local Rust text-to-speech CLI (sherpa-onnx, Kokoro by default). Use when the user says "read this aloud", "say it", "speak", "read me the answer", "TTS", "text to speech", "change the voice", "try another TTS model", "install a voice model", "stop talking", or asks to save speech as a WAV file. Also for questions about the Ctrl+Option+S hotkey that reads selected text in any app.
+description: Speak text aloud on this Mac with vox, a local Rust text-to-speech CLI (Gradium Phonon by default, plus Kokoro and other models). Use when the user says "read this aloud", "say it", "speak", "read me the answer", "TTS", "text to speech", "change the voice", "try another TTS model", "install a voice model", "stop talking", or asks to save speech as a WAV file. Also for questions about the Ctrl+Option+S hotkey that reads selected text in any app.
 ---
 
 # vox
 
-`vox` is a local text-to-speech CLI at `~/.local/bin/vox` (source `~/Desktop/vox`). A launchd daemon (`dev.vox.daemon`) keeps the model loaded, so speech starts in about 0.3 s. Everything runs offline after a model is downloaded. This skill ships in the repository (`skills/vox/SKILL.md`); `vox skill install` writes it to `~/.pi/agent/skills/vox/`.
+`vox` is a local text-to-speech CLI, installed with `brew install gitsoufiane/vox/vox` (binary `$(brew --prefix)/bin/vox`) or `npm install -g github:gitsoufiane/vox --allow-git=all --allow-scripts=github:gitsoufiane/vox`; source: [gitsoufiane/vox](https://github.com/gitsoufiane/vox). A launchd daemon (`dev.vox.daemon`) keeps the model loaded, so speech starts in about 0.03 s. Everything runs offline after a model is downloaded. `vox skill install` writes this skill to `$PI_CODING_AGENT_DIR/skills/vox/` (default `~/.pi/agent/skills/vox`).
 
 ## Speak
 
@@ -38,11 +38,11 @@ vox remove kokoro-int8
 vox status                          # config, daemon state, paths
 ```
 
-Catalog ids: `kokoro` (default, 54 voices, best quality), `kokoro-int8`, `kitten-nano`, `kitten-mini`, `piper-lessac`, `piper-ryan`, `supertonic` (44.1 kHz, numbered voices 0-9, English only in vox). The first letter of a Kokoro voice picks the pronunciation language: `a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese (Japanese and Chinese use eSpeak, so they are rougher than upstream Kokoro). Models live in `~/Library/Application Support/vox/models`; config is `config.json` next to them.
+Catalog ids: `kokoro` (default, 54 voices, best quality), `kokoro-int8`, `kitten-nano`, `kitten-mini`, `piper-lessac`, `piper-ryan`, `supertonic` (44.1 kHz, numbered voices 0-9, English only in vox), `phonon` (Gradium Phonon 31M, English, about 30x real time, voices `default`, `Zoey`, `Hugh`, `Easton`, ... from `vox voices phonon`; `-s` changes its rate only a little). The first letter of a Kokoro voice picks the pronunciation language: `a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese (Japanese and Chinese use eSpeak, so they are rougher than upstream Kokoro). Models live in `~/Library/Application Support/vox/models`; config is `config.json` next to them.
 
 ## Hotkey and other apps
 
-- Any app: select text, press Ctrl+Option+S; Ctrl+Option+X stops. The vox daemon registers these keys itself (no skhd). Copying the selection needs Accessibility access for `~/.cargo/bin/vox`.
+- Any app: select text, press Ctrl+Option+S; Ctrl+Option+X stops. The vox daemon registers these keys itself (no skhd). Copying the selection needs Accessibility access for the `vox` binary (`which vox`, for Homebrew `$(brew --prefix)/bin/vox`).
 - `vox hotkeys` shows the keys and opens the Accessibility pane. `vox hotkeys --speak ctrl+alt+r --stop ""` changes them (`""` turns one off); then run `vox daemon install` to restart the daemon.
 - Safari and other Cocoa apps: right-click → Services → Speak with Kokoro (calls `vox say`). Chrome does not pass selected text to macOS Services.
 

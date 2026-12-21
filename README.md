@@ -9,13 +9,30 @@ Fast local text-to-speech for macOS. One Rust binary, offline after the first mo
 
 ## Install
 
+Homebrew. The repository is its own tap (`Formula/vox.rb`):
+
 ```bash
-cargo install --path . --locked
-ln -sf ~/.cargo/bin/vox ~/.local/bin/vox   # if ~/.cargo/bin is not on PATH
-vox install kokoro
+brew tap gitsoufiane/vox https://github.com/gitsoufiane/vox
+brew install gitsoufiane/vox/vox
+```
+
+npm. Builds the binary with Cargo during install; npm 12 needs both flags; the second names the git source, not the package:
+
+```bash
+npm install -g github:gitsoufiane/vox --allow-git=all --allow-scripts=github:gitsoufiane/vox
+```
+
+From a checkout: `cargo install --path . --locked`.
+
+Then, for any of these:
+
+```bash
+vox install phonon                         # or kokoro; downloads the model
 vox daemon install                          # start at login
 vox skill install                           # Pi agent skill, then /reload in Pi
 ```
+
+Both packages build from source, so they need a Rust toolchain: Homebrew installs it as a build dependency, and npm expects `cargo` on PATH (`brew install rust`).
 
 The skill text lives in `skills/vox/SKILL.md` and is built into the binary. `vox skill install` writes it to `$PI_CODING_AGENT_DIR/skills/vox/` (default `~/.pi/agent`); run it again after you change the skill and rebuild.
 
@@ -50,6 +67,9 @@ vox status
 | `piper-lessac` | 20 MB | one voice, fastest |
 | `piper-ryan` | 33 MB | one male voice |
 | `supertonic` | 123 MB | 44.1 kHz, 10 numbered voices, English only in vox |
+| `phonon` | 69 MB | [Gradium Phonon 31M](https://huggingface.co/gradium/phonon-31m-en), English, 31 voices (`default` plus the US and UK voices of `gradium/phonon-voices`), about 30x real time |
+
+Phonon runs through the [`ptts`](https://crates.io/crates/ptts) crate (q8 weights on the CPU), not sherpa-onnx. `vox install phonon` downloads pinned files from Hugging Face. Its speed setting is the model's `duration_delta`, which changes the rate less than other models: `-s 1.5` made one sentence about 10% shorter.
 
 The first letter of a Kokoro voice sets the pronunciation language (`a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese), the same mapping as upstream Kokoro. Japanese and Chinese go through eSpeak here, not misaki, so they are rougher.
 
@@ -64,6 +84,7 @@ To add a model, add an entry to `MODELS` in `src/catalog.rs` with the release ar
 | supertonic | 0.24 s | 0.27 s | 8x |
 | kitten-nano | 0.25 s | 0.42 s | 5x |
 | kitten-mini | 0.23 s | 0.55 s | 3x |
+| phonon | 0.02 s | 0.03 s | 33x |
 
 With the daemon running, `vox say --no-wait` returns after about 0.3 s, when the first sentence is queued.
 

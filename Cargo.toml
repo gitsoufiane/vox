@@ -16,6 +16,7 @@ objc2-application-services = { version = "0.3.2", default-features = false, feat
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFRunLoop"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation"] }
 piper-phonemize = "1.6.1"
+ptts = { version = "=0.10.0", features = ["hf", "accelerate"] }
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

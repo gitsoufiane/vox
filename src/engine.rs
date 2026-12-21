@@ -4,13 +4,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig};
 
-use crate::catalog::Model;
+use std::sync::Mutex;
+
+use crate::catalog::{Family, Model};
 use crate::store;
 
 pub struct Engine {
     pub model: &'static Model,
-    tts: OfflineTts,
-    lang: String,
+    backend: Backend,
+}
+
+enum Backend {
+    Sherpa { tts: OfflineTts, lang: String },
+    Phonon(Mutex<crate::phonon::Phonon>),
 }
 
 pub struct Request<'a> {
@@ -29,6 +35,14 @@ impl Engine {
             );
         }
         let dir = store::model_path(model);
+        if model.family == Family::Phonon {
+            let p = crate::phonon::Phonon::load(&dir)
+                .with_context(|| format!("Phonon could not load {}", dir.display()))?;
+            return Ok(Self {
+                model,
+                backend: Backend::Phonon(Mutex::new(p)),
+            });
+        }
         let cfg = OfflineTtsConfig {
             model: model.engine_config(&dir, threads),
             ..Default::default()
@@ -39,14 +53,20 @@ impl Engine {
             l if l.is_empty() => "en-us".to_string(),
             l => l,
         };
-        Ok(Self { model, tts, lang })
+        Ok(Self {
+            model,
+            backend: Backend::Sherpa { tts, lang },
+        })
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.tts.sample_rate() as u32
+        match &self.backend {
+            Backend::Sherpa { tts, .. } => tts.sample_rate() as u32,
+            Backend::Phonon(p) => p.lock().map(|p| p.sample_rate()).unwrap_or(24_000),
+        }
     }
 
-    fn sid(&self, voice: Option<&str>) -> Result<i32> {
+    fn sid(&self, tts: &OfflineTts, voice: Option<&str>) -> Result<i32> {
         let name = voice.unwrap_or(self.model.default_voice());
         let sid = self.model.voice_id(name).with_context(|| {
             format!(
@@ -54,7 +74,7 @@ impl Engine {
                 self.model.id
             )
         })?;
-        let n = self.tts.num_speakers().max(1);
+        let n = tts.num_speakers().max(1);
         if sid < 0 || sid >= n {
             bail!(
                 "voice id {sid} is out of range: {} has {n} voices",
@@ -73,18 +93,35 @@ impl Engine {
         epoch: u64,
         mut sink: impl FnMut(Vec<f32>),
     ) -> Result<()> {
-        let sid = self.sid(req.voice)?;
+        let (tts, model_lang) = match &self.backend {
+            Backend::Sherpa { tts, lang } => (tts, lang),
+            Backend::Phonon(p) => {
+                let mut p = p
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Phonon lock poisoned"))?;
+                p.set_speed(req.speed)?;
+                let voice = req.voice.unwrap_or(self.model.default_voice());
+                for sentence in split_sentences(req.text) {
+                    if cancel.load(Ordering::SeqCst) != epoch {
+                        return Ok(());
+                    }
+                    p.synth(&sentence, voice, cancel, epoch, &mut sink)?;
+                }
+                return Ok(());
+            }
+        };
+        let sid = self.sid(tts, req.voice)?;
         let lang = match self.model.family {
-            crate::catalog::Family::Kokoro => self
+            Family::Kokoro => self
                 .model
                 .voices
                 .get(sid as usize)
                 .and_then(|v| kokoro_lang(v))
-                .unwrap_or(&self.lang),
-            _ => &self.lang,
+                .unwrap_or(model_lang),
+            _ => model_lang,
         };
         let mut extra = None;
-        if self.model.family == crate::catalog::Family::Supertonic {
+        if self.model.family == Family::Supertonic {
             extra = Some(std::iter::once(("lang".to_string(), serde_json::json!("en"))).collect());
         }
         for sentence in split_sentences(req.text) {
@@ -112,7 +149,7 @@ impl Engine {
                 ..Default::default()
             };
             let c = cancel.clone();
-            let audio = self.tts.generate_with_config(
+            let audio = tts.generate_with_config(
                 &sentence,
                 &cfg,
                 Some(move |_: &[f32], _: f32| c.load(Ordering::SeqCst) == epoch),

@@ -107,6 +107,11 @@ pub fn install(m: &Model) -> Result<PathBuf> {
     }
     fs::create_dir_all(&staging)?;
 
+    if m.family == crate::catalog::Family::Phonon {
+        eprintln!("downloading {} (~{} MB) from Hugging Face", m.id, m.size_mb);
+        crate::phonon::download(&staging.join(m.archive))?;
+        return finish_install(m, &staging, &dest);
+    }
     eprintln!("downloading {} (~{} MB) from {}", m.id, m.size_mb, m.url());
     let resp = ureq::get(&m.url())
         .call()
@@ -122,18 +127,21 @@ pub fn install(m: &Model) -> Result<PathBuf> {
         .unpack(&staging)
         .context("cannot unpack the model archive")?;
     eprintln!();
+    finish_install(m, &staging, &dest)
+}
 
+fn finish_install(m: &Model, staging: &std::path::Path, dest: &std::path::Path) -> Result<PathBuf> {
     let unpacked = staging.join(m.archive);
     if !unpacked.is_dir() {
         bail!("archive did not contain the folder {}", m.archive);
     }
     if dest.exists() {
-        fs::remove_dir_all(&dest)?;
+        fs::remove_dir_all(dest)?;
     }
-    fs::rename(&unpacked, &dest)?;
-    fs::remove_dir_all(&staging)?;
+    fs::rename(&unpacked, dest)?;
+    fs::remove_dir_all(staging)?;
     fs::write(dest.join(".complete"), "")?;
-    Ok(dest)
+    Ok(dest.to_path_buf())
 }
 
 pub fn remove(m: &Model) -> Result<()> {

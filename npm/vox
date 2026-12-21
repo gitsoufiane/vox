@@ -1,0 +1,4 @@
+#!/bin/sh
+# npm links this script; the install script built the binary next to it.
+here=$(dirname "$(realpath "$0")")
+exec "$here/../target/release/vox" "$@"
