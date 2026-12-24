@@ -1,9 +1,7 @@
 //! Turn selected text (Markdown, web pages, PDFs, terminal output) into text worth reading aloud.
 //! Every pass is linear or bounded per character: a selection can be a whole large page.
 
-/// Longest link target or HTML tag looked for; keeps unclosed ones from rescanning the line.
-const MAX_MARKUP: usize = 1 << 20;
-/// Unclosed links or tags allowed per line before the rest is left as written.
+/// Unclosed link targets allowed per line before the rest is left as written.
 const MAX_FAILED_SCANS: usize = 16;
 /// Inline code is swapped for one private-use character while the line is cleaned.
 const FIRST_SLOT: u32 = 0xE000;
@@ -161,7 +159,11 @@ fn table_row(line: &str) -> Option<Option<String>> {
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .collect();
-    Some(Some(format!("{}.", cells.join(", "))))
+    let mut row = cells.join(", ");
+    if !ends_line(&row) {
+        row.push('.');
+    }
+    Some(Some(row))
 }
 
 /// Links, URLs, inline code, HTML tags, entities, emphasis and emoji.
@@ -202,10 +204,10 @@ fn inline(line: &str) -> String {
     words.join(" ")
 }
 
-/// Byte offset of the first `close` that is not paired with an `open`, within `MAX_MARKUP`.
+/// Byte offset of the first `close` that is not paired with an `open`.
 fn closing(s: &str, open: char, close: char) -> Option<usize> {
     let mut depth = 0;
-    for (i, c) in s.char_indices().take_while(|(i, _)| *i < MAX_MARKUP) {
+    for (i, c) in s.char_indices() {
         if c == close && depth == 0 {
             return Some(i);
         } else if c == close {
@@ -264,32 +266,47 @@ fn urls(s: &str) -> String {
         let web = ["http", "https"]
             .iter()
             .any(|w| s[scheme..colon].eq_ignore_ascii_case(w));
-        if web {
+        let host = if web {
             out.push_str(&s[done..scheme]);
             out.push_str(host.strip_prefix("www.").unwrap_or(host));
-            done = colon + 3 + address.len();
+            ""
         } else {
             out.push_str(&s[done..colon + 3]);
-            done = colon + 3 + authority.len() - host.len();
-        }
+            let path = address.split(['?', '#']).next().unwrap_or("");
+            &path[authority.len() - host.len()..]
+        };
+        out.push_str(host);
+        done = colon + 3 + address.len();
     }
     out.push_str(&s[done..]);
     out
 }
 
-/// Bytes of `s` that belong to the address. An em dash, CJK punctuation, or CJK text right
-/// after a Latin letter is prose; a path such as "/wiki/東京" or "Rock–paper" keeps its own.
+/// Bytes of `s` that belong to the address. Prose ends it: an em dash, CJK punctuation, or CJK
+/// text after a Latin letter or right after the host's "/". A path such as "/wiki/東京" stays.
+// shortcut: "/wiki/A股" is cut before "股"; telling it from prose needs a dictionary.
 fn address_len(s: &str) -> usize {
     let mut previous = '/';
+    let mut slashes = 0;
     for (i, c) in s.char_indices() {
         let punctuation = c == '—' || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFF65);
-        let cjk_text = u32::from(c) >= 0x2E80 && previous.is_ascii_alphanumeric();
+        let cjk_text = is_cjk(c)
+            && (previous.is_ascii_alphanumeric() || (previous == '/' && slashes == 1))
+            // CJK followed by URL syntax is still the address: "?q=abc东京&token=x".
+            && !s[i..]
+                .trim_start_matches(is_cjk)
+                .starts_with(['&', '=', '?', '#', '%', '/']);
         if c.is_whitespace() || "<>\"".contains(c) || punctuation || cjk_text {
             return i;
         }
+        slashes += usize::from(c == '/');
         previous = c;
     }
     s.len()
+}
+
+fn is_cjk(c: char) -> bool {
+    u32::from(c) >= 0x2E80 && !is_emoji(c)
 }
 
 /// Drop known HTML tags only, so "2 < 3", "a<b && c>d" and `Vec<String>` stay.
@@ -299,7 +316,10 @@ fn tags(s: &str) -> String {
         "b",
         "blockquote",
         "br",
+        "center",
         "code",
+        "del",
+        "details",
         "div",
         "em",
         "h1",
@@ -311,13 +331,20 @@ fn tags(s: &str) -> String {
         "hr",
         "i",
         "img",
+        "ins",
+        "kbd",
         "li",
+        "mark",
         "ol",
         "p",
+        "picture",
         "pre",
+        "small",
+        "source",
         "span",
         "strong",
         "sub",
+        "summary",
         "sup",
         "table",
         "tbody",
@@ -327,19 +354,17 @@ fn tags(s: &str) -> String {
         "tr",
         "u",
         "ul",
+        "video",
     ];
     let mut out = String::new();
     let mut rest = s;
-    let last = s.rfind('>').unwrap_or(0);
-    let mut failures = 0;
     while let Some(start) = rest.find('<') {
-        if s.len() - rest.len() > last || failures > MAX_FAILED_SCANS {
-            break;
-        }
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        let inside = closing(&tail[1..], '\0', '>').map(|end| (&tail[1..end + 1], end + 2));
-        failures += usize::from(inside.is_none());
+        let inside = tail[1..]
+            .find(['<', '>'])
+            .filter(|end| tail[1 + end..].starts_with('>'))
+            .map(|end| (&tail[1..end + 1], end + 2));
         match inside {
             // "<https://…>": drop both brackets and leave the address for `urls`.
             Some((address, after)) if address.starts_with("http") => {
@@ -348,9 +373,9 @@ fn tags(s: &str) -> String {
             }
             Some((tag, after)) if is_tag(tag, NAMES) => {
                 rest = &tail[after..];
-                // A removed tag must not leave a space before punctuation.
+                // No space before punctuation, but ".env" keeps the one before it.
                 let punctuation = rest.strip_prefix(['.', ',']);
-                if punctuation.is_some_and(|r| r.is_empty() || r.starts_with([' ', '<'])) {
+                if punctuation.is_some_and(|r| !r.starts_with(char::is_alphanumeric)) {
                     out.truncate(out.trim_end().len());
                 } else {
                     out.push(' ');
@@ -373,17 +398,45 @@ fn is_tag(inside: &str, names: &[&str]) -> bool {
         .find(|c: char| !c.is_ascii_alphanumeric())
         .unwrap_or(inside.len());
     let (name, attrs) = inside.split_at(len);
-    let attrs = attrs.trim().trim_end_matches('/');
-    // The first word is `name=…` or a known boolean, not just any "=" in "x<b and y==2".
-    let first = attrs.split_whitespace().next().unwrap_or("");
-    let name_end = first
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-        .unwrap_or(first.len());
-    let attributes = (name_end > 0
-        && first[name_end..].starts_with('=')
-        && !first[name_end..].starts_with("=="))
-        || matches!(first, "hidden" | "open" | "disabled");
-    names.contains(&name.to_ascii_lowercase().as_str()) && (attrs.is_empty() || attributes)
+    let attrs = attrs.trim().trim_end_matches('/').trim_end();
+    names.contains(&name.to_ascii_lowercase().as_str())
+        && (attrs.is_empty() || is_attributes(attrs))
+}
+
+/// HTML attributes with at least one `name=value`, or only common valueless ones. So the
+/// "and y==2" of "x<b and y==2 or z>0" is not one.
+fn is_attributes(mut s: &str) -> bool {
+    const BOOLEANS: &[&str] = &[
+        "controls", "disabled", "download", "hidden", "nowrap", "open",
+    ];
+    let mut valued = false;
+    let mut bare_only = true;
+    while !s.is_empty() {
+        let len = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_:".contains(c)))
+            .unwrap_or(s.len());
+        if len == 0 {
+            return false;
+        }
+        let (name, rest) = s.split_at(len);
+        s = rest.trim_start();
+        let Some(value) = s.strip_prefix('=') else {
+            bare_only &= BOOLEANS.contains(&name) || name.starts_with("data-");
+            continue;
+        };
+        let value = value.trim_start();
+        let end = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => value[1..].find(q).map(|i| i + 2),
+            Some('=') | None => None,
+            Some(_) => Some(value.find(char::is_whitespace).unwrap_or(value.len())),
+        };
+        let Some(end) = end else {
+            return false;
+        };
+        valued = true;
+        s = value[end..].trim_start();
+    }
+    valued || bare_only
 }
 
 fn entities(s: &str) -> String {
@@ -407,9 +460,26 @@ fn emphasis(s: &str) -> String {
 
 fn unpair(chars: &[char], mark: &[char]) -> Vec<char> {
     let n = mark.len();
-    // ASCII only: Chinese and Japanese put bold inside a run of letters.
-    let word = |i: usize| chars.get(i).is_some_and(char::is_ascii_alphanumeric);
-    let solid = |i: usize| chars.get(i).is_some_and(|c| !c.is_whitespace());
+    let at = |i: usize| chars.get(i).copied();
+    // Chinese and Japanese put bold inside a run of text; a single "*" there is times.
+    let edge = |c: Option<char>, extra: &str| {
+        c.is_none_or(|c| c.is_whitespace() || extra.contains(c) || (n > 1 && is_cjk(c)))
+    };
+    let opens = |i: usize| {
+        edge(i.checked_sub(1).and_then(at), "([{\"'“‘—-:")
+            && at(i + n).is_some_and(|c| !c.is_whitespace() && !").,/".contains(c))
+    };
+    let closes = |i: usize| {
+        let Some(before) = i.checked_sub(1).and_then(at) else {
+            return false;
+        };
+        if before.is_whitespace() || "(/".contains(before) {
+            return false;
+        }
+        // "**API**s" and "**Note:**see" close too.
+        let plural = at(i + n) == Some('s') && !at(i + n + 1).is_some_and(char::is_alphanumeric);
+        edge(at(i + n), ".,;:!?)]}\"'”’…—-") || plural || (n > 1 && ":.!?".contains(before))
+    };
     let mut drop = vec![false; chars.len()];
     let mut opened = None;
     let mut i = 0;
@@ -421,18 +491,13 @@ fn unpair(chars: &[char], mark: &[char]) -> Vec<char> {
             i += 1;
             continue;
         }
-        let before = i.checked_sub(1);
         match opened {
-            // "**Note:**see" and "**API**s" close too; "2**10" and "a*b" do not.
-            Some(start)
-                if before.is_some_and(solid)
-                    && (!word(i + n) || before.is_some_and(|p| !word(p)) || n > 1) =>
-            {
+            Some(start) if closes(i) => {
                 drop[start..start + n].fill(true);
                 drop[i..i + n].fill(true);
                 opened = None;
             }
-            _ if !before.is_some_and(word) && solid(i + n) => opened = Some(i),
+            _ if opens(i) => opened = Some(i),
             _ => {}
         }
         i += n;
@@ -501,6 +566,15 @@ mod tests {
             "2 < 3 and 4 > 1.",
             "if a<b && c>d then stop.",
             "if x<b and y==2 or z>0 then stop",
+            "(a+b)**2 + (c+d)**2",
+            "f(x)*g(x) + h(x)*2",
+            "x[0]*y[0] + x[1]*y[1]",
+            "total = (*x)+(*y);",
+            "ширина*высота*длина",
+            "面积=长*宽*高",
+            "rm build/*.o src/*.c *.tmp",
+            "SELECT count(*), sum(*)",
+            "cp a/**/*.js b/**/*.ts",
             "2**10 is 1024 and 3**2 is 9.",
             "Pass **args and **kwargs here.",
             "I like C# and F#.",
@@ -540,7 +614,6 @@ mod tests {
     #[test]
     fn bold_inside_words_and_long_markup() {
         assert_eq!(clean("这是**重要**的内容。"), "这是重要的内容。");
-        assert_eq!(clean("これは*重要*です"), "これは重要です");
         assert_eq!(clean("**Note:**see the **API**s"), "Note:see the APIs");
         assert_eq!(clean("Edit <code>.env</code> now."), "Edit .env now.");
         let data = "A".repeat(5000);
@@ -550,6 +623,17 @@ mod tests {
         );
         assert_eq!(clean(&format!("<img src=\"{data}\"> done")), "done");
         assert_eq!(clean("<div hidden>ok</div>"), "ok");
+        assert_eq!(
+            clean("<a href = \"x\">go</a> <p xml:lang=\"en\">now</p>"),
+            "go now"
+        );
+        assert_eq!(clean("(see <a href=x>docs</a>.)"), "(see docs.)");
+        assert_eq!(
+            clean("<details>\n<summary>More</summary>\n</details>"),
+            "More"
+        );
+        assert_eq!(clean("| Works. | ok |"), "Works., ok.");
+        assert_eq!(clean("| a | Done. |"), "a, Done.");
         assert_eq!(clean("x\u{1b}]52;c;abc\nKeep this"), "x\nKeep this");
         assert_eq!(clean("```\nx=1\n````\nafter"), "Code block.\nafter");
     }
@@ -588,6 +672,15 @@ mod tests {
                 "postgres://admin:s3cret@db:5432/app",
                 "postgres://db:5432/app",
             ),
+            (
+                "jdbc:mysql://db/x?user=a&password=s3cret",
+                "jdbc:mysql://db/x",
+            ),
+            (
+                "打开 https://github.com/进行登录",
+                "打开 github.com进行登录",
+            ),
+            ("https://a.com/?q=abc东京&token=X", "a.com"),
         ] {
             assert_eq!(clean(text), spoken);
         }
@@ -646,8 +739,22 @@ mod tests {
     #[test]
     fn large_hostile_input_stays_fast() {
         let start = std::time::Instant::now();
-        for unit in ["[a](", "*a* ", "http://a ", "<a ", "```x\n", "a` "] {
-            clean(&unit.repeat(400_000 / unit.len()));
+        for unit in [
+            "[a](",
+            "*a* ",
+            "http://a ",
+            "a://",
+            "http://",
+            "<a ",
+            "<a",
+            "<",
+            "```x\n",
+            "a` ",
+        ] {
+            let body = unit.repeat(400_000 / unit.len());
+            // Also with one closer at the far end, which makes every scan "succeed".
+            clean(&format!("{body}>)"));
+            clean(&body);
         }
         // The quadratic version took over a minute in release mode.
         assert!(start.elapsed().as_secs() < 30);

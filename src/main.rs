@@ -150,8 +150,8 @@ fn main() {
 fn dash_text(arg: OsString) -> OsString {
     // Flags are "-x" or "--name"; a dash before a space, a digit or "--\n" is text.
     let text = match arg.as_encoded_bytes() {
-        [b'-', next, ..] if next.is_ascii_whitespace() || next.is_ascii_digit() => true,
-        [b'-', b'-', b'-' | b'\n', ..] => true,
+        [b'-', b'-', next, ..] => !next.is_ascii_alphabetic(),
+        [b'-', next, ..] => !next.is_ascii_alphabetic() && *next != b'-',
         _ => false,
     };
     if text {
