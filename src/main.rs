@@ -8,6 +8,7 @@ mod mac;
 mod phonon;
 mod pick;
 mod store;
+mod text;
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ struct Cli {
 enum Cmd {
     /// Speak text. Reads arguments, then stdin, then the clipboard.
     Say {
+        #[arg(allow_hyphen_values = true)]
         text: Vec<String>,
         /// Copy the current selection in the front app first (needs Accessibility access).
         #[arg(long)]
@@ -166,6 +168,9 @@ fn run(cli: Cli) -> Result<()> {
                     rate = sr;
                     all.extend(s)
                 })?;
+                if all.is_empty() {
+                    bail!("there is nothing to speak in that text");
+                }
                 audio::write_wav(&path, &all, rate)?;
                 println!("{}", path.display());
                 return Ok(());

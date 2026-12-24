@@ -96,13 +96,14 @@ impl Engine {
         mut sink: impl FnMut(Vec<f32>),
     ) -> Result<()> {
         let model = self.model;
+        let sentences = split_sentences(&crate::text::clean(req.text));
         let (tts, model_lang) = match &mut self.backend {
             Backend::Sherpa { tts, lang } => (&*tts, &*lang),
             Backend::Phonon(p) => {
                 p.set_speed(req.speed)?;
                 let index = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
                 let voice = model.voices[index];
-                for sentence in split_sentences(req.text) {
+                for sentence in sentences {
                     if cancel.load(Ordering::SeqCst) != epoch {
                         return Ok(());
                     }
@@ -117,7 +118,7 @@ impl Engine {
                     eprintln!("vox: breeze ignores speed {}", req.speed);
                 }
                 let voice = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
-                for sentence in split_sentences(req.text) {
+                for sentence in sentences {
                     if cancel.load(Ordering::SeqCst) != epoch {
                         return Ok(());
                     }
@@ -137,7 +138,7 @@ impl Engine {
         };
         let extra = (model.family == Family::Supertonic)
             .then(|| [("lang".to_string(), serde_json::json!("en"))].into());
-        for sentence in split_sentences(req.text) {
+        for sentence in sentences {
             if cancel.load(Ordering::SeqCst) != epoch {
                 return Ok(());
             }
