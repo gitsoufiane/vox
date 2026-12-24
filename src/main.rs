@@ -148,7 +148,13 @@ fn main() {
 /// A selection such as "- item" is text, not a flag: a leading space makes clap read it so,
 /// and the text cleaner trims it again.
 fn dash_text(arg: OsString) -> OsString {
-    if arg.as_encoded_bytes().starts_with(b"- ") {
+    // Flags are "-x" or "--name"; a dash before a space, a digit or "--\n" is text.
+    let text = match arg.as_encoded_bytes() {
+        [b'-', next, ..] if next.is_ascii_whitespace() || next.is_ascii_digit() => true,
+        [b'-', b'-', b'-' | b'\n', ..] => true,
+        _ => false,
+    };
+    if text {
         let mut spaced = OsString::from(" ");
         spaced.push(arg);
         spaced

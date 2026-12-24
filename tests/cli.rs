@@ -19,6 +19,8 @@ fn options_work_on_both_sides_of_the_text() {
         &["hi", "-o", "x.wav", "-s", "1.5"][..],
         &["-o", "x.wav", "hi there", "--no-wait"],
         &["- first item", "-o", "x.wav"],
+        &["-5 degrees", "-o", "x.wav"],
+        &["---\ntitle", "-o", "x.wav"],
         &["-o", "x.wav", "--", "-5", "degrees"],
     ] {
         // Parsing passed: the run got as far as loading a model.

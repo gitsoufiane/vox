@@ -132,9 +132,13 @@ impl Output {
 
     pub fn push(&self, samples: Vec<f32>, sample_rate: u32) -> Result<()> {
         let mut state = self.lock();
-        let usable = state
-            .take()
-            .filter(|(s, _)| !s.broken.load(Ordering::SeqCst));
+        let usable = state.take().filter(|(s, _)| {
+            let broken = s.broken.load(Ordering::SeqCst);
+            if broken && !s.is_idle() {
+                self.lost.store(true, Ordering::SeqCst);
+            }
+            !broken
+        });
         let speaker = match usable {
             Some((s, _)) => s,
             None => Speaker::open()?,

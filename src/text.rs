@@ -2,7 +2,9 @@
 //! Every pass is linear or bounded per character: a selection can be a whole large page.
 
 /// Longest link target or HTML tag looked for; keeps unclosed ones from rescanning the line.
-const MAX_MARKUP: usize = 2048;
+const MAX_MARKUP: usize = 1 << 20;
+/// Unclosed links or tags allowed per line before the rest is left as written.
+const MAX_FAILED_SCANS: usize = 16;
 /// Inline code is swapped for one private-use character while the line is cleaned.
 const FIRST_SLOT: u32 = 0xE000;
 const LAST_SLOT: u32 = 0xF8FF;
@@ -63,16 +65,22 @@ fn fence_run(line: &str) -> Option<&str> {
 }
 
 /// For each line that opens a code block, the line that closes it: the next fence of the same
-/// run, if it is bare. A fence with a language name there means the first one was stray.
+/// character that is at least as long, if it is bare. One with a language name there means the
+/// first fence was stray.
 fn fence_closers(lines: &[&str]) -> Vec<Option<usize>> {
     let mut closers = vec![None; lines.len()];
-    // Walking backwards, `next` holds the following fence line of each run.
-    let mut next = std::collections::HashMap::<&str, (usize, bool)>::new();
+    // Walking backwards, `next` holds the following fences of each character, nearest last,
+    // with shorter ones removed as they can never close a longer opener.
+    let mut next = std::collections::HashMap::<u8, Vec<(usize, usize, bool)>>::new();
     for (i, line) in lines.iter().enumerate().rev() {
         let line = line.trim();
         if let Some(run) = fence_run(line) {
-            closers[i] = next.get(run).filter(|(_, bare)| *bare).map(|(j, _)| *j);
-            next.insert(run, (i, line == run));
+            let stack = next.entry(run.as_bytes()[0]).or_default();
+            while stack.last().is_some_and(|(_, len, _)| *len < run.len()) {
+                stack.pop();
+            }
+            closers[i] = stack.last().filter(|(_, _, bare)| *bare).map(|(j, ..)| *j);
+            stack.push((i, run.len(), line == run));
         }
     }
     closers
@@ -213,9 +221,16 @@ fn closing(s: &str, open: char, close: char) -> Option<usize> {
 fn links(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
+    // Without a ")" left, no link can close: stop before the scans add up.
+    let last = s.rfind(')').unwrap_or(0);
+    let mut failures = 0;
     while let Some(mid) = rest.find("](") {
+        if s.len() - rest.len() > last || failures > MAX_FAILED_SCANS {
+            break;
+        }
         let (head, tail) = (&rest[..mid], &rest[mid + 2..]);
         let (Some(open), Some(close)) = (head.rfind('['), closing(tail, '(', ')')) else {
+            failures += 1;
             out.push_str(&rest[..mid + 2]);
             rest = tail;
             continue;
@@ -229,39 +244,52 @@ fn links(s: &str) -> String {
     out
 }
 
-/// Read a web address as its host name only, without any user name, token or path.
+/// Read a web address as its host name only, without any user name, token or path. Other
+/// schemes ("postgres://") keep their text but lose the user name and password.
 fn urls(s: &str) -> String {
-    // Same byte length as `s`, so positions found here are valid there.
-    let lower = s.to_ascii_lowercase();
     let mut out = String::new();
     let mut done = 0;
-    for (colon, _) in lower.match_indices("://") {
-        let before = &lower[..colon];
-        let Some(scheme) = ["https", "http"].iter().find(|p| before.ends_with(**p)) else {
-            continue;
-        };
-        let start = colon - scheme.len();
-        if start < done {
+    for (colon, _) in s.match_indices("://") {
+        let scheme = s[..colon]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+.-".contains(c)))
+            .map_or(0, |i| i + s[i..].chars().next().map_or(1, char::len_utf8));
+        if scheme == colon || scheme < done {
             continue;
         }
         let address = &s[colon + 3..];
-        // Stop at CJK text and punctuation such as "，" or "—"; accented letters stay.
-        let end = address
-            .find(|c: char| {
-                c.is_whitespace()
-                    || "<>\"".contains(c)
-                    || (!c.is_ascii() && !(c.is_alphabetic() && u32::from(c) < 0x3000))
-            })
-            .unwrap_or(address.len());
+        let end = address_len(address);
         let address = address[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
-        let host = address.split(['/', '?', '#']).next().unwrap_or("");
-        let host = host.rsplit('@').next().unwrap_or("");
-        out.push_str(&s[done..start]);
-        out.push_str(host.strip_prefix("www.").unwrap_or(host));
-        done = colon + 3 + address.len();
+        let authority = address.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("");
+        let web = ["http", "https"]
+            .iter()
+            .any(|w| s[scheme..colon].eq_ignore_ascii_case(w));
+        if web {
+            out.push_str(&s[done..scheme]);
+            out.push_str(host.strip_prefix("www.").unwrap_or(host));
+            done = colon + 3 + address.len();
+        } else {
+            out.push_str(&s[done..colon + 3]);
+            done = colon + 3 + authority.len() - host.len();
+        }
     }
     out.push_str(&s[done..]);
     out
+}
+
+/// Bytes of `s` that belong to the address. An em dash, CJK punctuation, or CJK text right
+/// after a Latin letter is prose; a path such as "/wiki/東京" or "Rock–paper" keeps its own.
+fn address_len(s: &str) -> usize {
+    let mut previous = '/';
+    for (i, c) in s.char_indices() {
+        let punctuation = c == '—' || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFF65);
+        let cjk_text = u32::from(c) >= 0x2E80 && previous.is_ascii_alphanumeric();
+        if c.is_whitespace() || "<>\"".contains(c) || punctuation || cjk_text {
+            return i;
+        }
+        previous = c;
+    }
+    s.len()
 }
 
 /// Drop known HTML tags only, so "2 < 3", "a<b && c>d" and `Vec<String>` stay.
@@ -302,10 +330,16 @@ fn tags(s: &str) -> String {
     ];
     let mut out = String::new();
     let mut rest = s;
+    let last = s.rfind('>').unwrap_or(0);
+    let mut failures = 0;
     while let Some(start) = rest.find('<') {
+        if s.len() - rest.len() > last || failures > MAX_FAILED_SCANS {
+            break;
+        }
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
         let inside = closing(&tail[1..], '\0', '>').map(|end| (&tail[1..end + 1], end + 2));
+        failures += usize::from(inside.is_none());
         match inside {
             // "<https://…>": drop both brackets and leave the address for `urls`.
             Some((address, after)) if address.starts_with("http") => {
@@ -315,7 +349,8 @@ fn tags(s: &str) -> String {
             Some((tag, after)) if is_tag(tag, NAMES) => {
                 rest = &tail[after..];
                 // A removed tag must not leave a space before punctuation.
-                if rest.starts_with(['.', ',']) {
+                let punctuation = rest.strip_prefix(['.', ',']);
+                if punctuation.is_some_and(|r| r.is_empty() || r.starts_with([' ', '<'])) {
                     out.truncate(out.trim_end().len());
                 } else {
                     out.push(' ');
@@ -339,7 +374,15 @@ fn is_tag(inside: &str, names: &[&str]) -> bool {
         .unwrap_or(inside.len());
     let (name, attrs) = inside.split_at(len);
     let attrs = attrs.trim().trim_end_matches('/');
-    let attributes = attrs.starts_with(|c: char| c.is_ascii_alphabetic()) && attrs.contains('=');
+    // The first word is `name=…` or a known boolean, not just any "=" in "x<b and y==2".
+    let first = attrs.split_whitespace().next().unwrap_or("");
+    let name_end = first
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .unwrap_or(first.len());
+    let attributes = (name_end > 0
+        && first[name_end..].starts_with('=')
+        && !first[name_end..].starts_with("=="))
+        || matches!(first, "hidden" | "open" | "disabled");
     names.contains(&name.to_ascii_lowercase().as_str()) && (attrs.is_empty() || attributes)
 }
 
@@ -364,7 +407,8 @@ fn emphasis(s: &str) -> String {
 
 fn unpair(chars: &[char], mark: &[char]) -> Vec<char> {
     let n = mark.len();
-    let word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
+    // ASCII only: Chinese and Japanese put bold inside a run of letters.
+    let word = |i: usize| chars.get(i).is_some_and(char::is_ascii_alphanumeric);
     let solid = |i: usize| chars.get(i).is_some_and(|c| !c.is_whitespace());
     let mut drop = vec![false; chars.len()];
     let mut opened = None;
@@ -379,7 +423,11 @@ fn unpair(chars: &[char], mark: &[char]) -> Vec<char> {
         }
         let before = i.checked_sub(1);
         match opened {
-            Some(start) if before.is_some_and(solid) && !word(i + n) => {
+            // "**Note:**see" and "**API**s" close too; "2**10" and "a*b" do not.
+            Some(start)
+                if before.is_some_and(solid)
+                    && (!word(i + n) || before.is_some_and(|p| !word(p)) || n > 1) =>
+            {
                 drop[start..start + n].fill(true);
                 drop[i..i + n].fill(true);
                 opened = None;
@@ -416,9 +464,16 @@ fn strip_controls(s: &str) -> String {
                 }
                 // Window titles and links end at BEL or ESC \.
                 Some(']') => {
-                    let end = chars.by_ref().find(|c| matches!(c, '\u{7}' | '\u{1b}'));
-                    if end == Some('\u{1b}') {
-                        chars.next();
+                    let end = chars
+                        .by_ref()
+                        .find(|c| matches!(c, '\u{7}' | '\u{1b}' | '\n'));
+                    match end {
+                        Some('\u{1b}') => {
+                            chars.next();
+                        }
+                        // An unfinished code must not eat the lines after it.
+                        Some('\n') => out.push('\n'),
+                        _ => {}
                     }
                 }
                 Some('(' | ')') => {
@@ -445,6 +500,7 @@ mod tests {
             "5 * 3 * 2 is 30.",
             "2 < 3 and 4 > 1.",
             "if a<b && c>d then stop.",
+            "if x<b and y==2 or z>0 then stop",
             "2**10 is 1024 and 3**2 is 9.",
             "Pass **args and **kwargs here.",
             "I like C# and F#.",
@@ -482,6 +538,23 @@ mod tests {
     }
 
     #[test]
+    fn bold_inside_words_and_long_markup() {
+        assert_eq!(clean("这是**重要**的内容。"), "这是重要的内容。");
+        assert_eq!(clean("これは*重要*です"), "これは重要です");
+        assert_eq!(clean("**Note:**see the **API**s"), "Note:see the APIs");
+        assert_eq!(clean("Edit <code>.env</code> now."), "Edit .env now.");
+        let data = "A".repeat(5000);
+        assert_eq!(
+            clean(&format!("![chart](data:x,{data}) done")),
+            "chart done"
+        );
+        assert_eq!(clean(&format!("<img src=\"{data}\"> done")), "done");
+        assert_eq!(clean("<div hidden>ok</div>"), "ok");
+        assert_eq!(clean("x\u{1b}]52;c;abc\nKeep this"), "x\nKeep this");
+        assert_eq!(clean("```\nx=1\n````\nafter"), "Code block.\nafter");
+    }
+
+    #[test]
     fn reads_only_the_host_of_an_address() {
         for (text, spoken) in [
             (
@@ -501,6 +574,20 @@ mod tests {
             ),
             ("see https://a.com/x—then go", "see a.com—then go"),
             ("https://a.com/café/menu", "a.com"),
+            (
+                "https://ja.wikipedia.org/wiki/東京 now",
+                "ja.wikipedia.org now",
+            ),
+            (
+                "https://en.wikipedia.org/wiki/Rock–paper",
+                "en.wikipedia.org",
+            ),
+            ("https://a.com?token=ab€SECRET", "a.com"),
+            ("https://user:pa€ss@host.com/x", "host.com"),
+            (
+                "postgres://admin:s3cret@db:5432/app",
+                "postgres://db:5432/app",
+            ),
         ] {
             assert_eq!(clean(text), spoken);
         }
