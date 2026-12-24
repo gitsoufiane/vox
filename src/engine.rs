@@ -95,31 +95,62 @@ impl Engine {
             }
             _ => {}
         }
-        for sentence in split_sentences(&crate::text::clean(req.text)) {
-            if cancel.load(Ordering::SeqCst) != epoch {
-                return Ok(());
-            }
-            let mut paced = |samples| pacer.push(samples, &mut sink);
-            match &mut self.backend {
-                Backend::Phonon(p) => {
-                    let index = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
-                    p.synth(&sentence, model.voices[index], cancel, epoch, &mut paced)?;
+        let rate_sink = &mut sink;
+        speak(
+            req.text,
+            &mut pacer,
+            cancel,
+            epoch,
+            rate_sink,
+            |sentence, paced| {
+                let voice = req.voice.unwrap_or(model.default_voice());
+                match &mut self.backend {
+                    Backend::Phonon(p) => {
+                        let index = model.voice_index(voice)?;
+                        p.synth(sentence, model.voices[index], cancel, epoch, &mut |s| {
+                            paced(s)
+                        })
+                    }
+                    Backend::Breeze(b) => b.synth(
+                        sentence,
+                        model.voice_index(voice)?,
+                        cancel,
+                        epoch,
+                        &mut |s| paced(s),
+                    ),
+                    Backend::Sherpa { tts, lang } => {
+                        let one = Request {
+                            text: sentence,
+                            ..*req
+                        };
+                        sherpa_sentence(model, tts, lang, &one, cancel, epoch, paced)
+                    }
                 }
-                Backend::Breeze(b) => {
-                    let voice = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
-                    b.synth(&sentence, voice, cancel, epoch, &mut paced)?;
-                }
-                Backend::Sherpa { tts, lang } => {
-                    sherpa_sentence(model, tts, lang, req, &sentence, cancel, epoch, &mut paced)?;
-                }
-            }
-            if cancel.load(Ordering::SeqCst) != epoch {
-                return Ok(());
-            }
-            pacer.end(&sentence, &mut sink);
-        }
-        Ok(())
+            },
+        )
     }
+}
+
+/// Clean the text, then synthesize it sentence by sentence with even pauses.
+fn speak(
+    text: &str,
+    pacer: &mut Pacer,
+    cancel: &AtomicU64,
+    epoch: u64,
+    sink: &mut impl FnMut(Vec<f32>),
+    mut synth: impl FnMut(&str, &mut dyn FnMut(Vec<f32>)) -> Result<()>,
+) -> Result<()> {
+    for sentence in split_sentences(&crate::text::clean(text)) {
+        if cancel.load(Ordering::SeqCst) != epoch {
+            break;
+        }
+        synth(&sentence, &mut |samples| pacer.push(samples, sink))?;
+        if cancel.load(Ordering::SeqCst) != epoch {
+            break;
+        }
+        pacer.end(&sentence, sink);
+    }
+    Ok(())
 }
 
 fn sid_for(model: &Model, tts: &OfflineTts, voice: Option<&str>) -> Result<i32> {
@@ -134,17 +165,16 @@ fn sid_for(model: &Model, tts: &OfflineTts, voice: Option<&str>) -> Result<i32> 
     Ok(sid)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sherpa_sentence(
     model: &Model,
     tts: &OfflineTts,
     model_lang: &str,
     req: &Request,
-    sentence: &str,
     cancel: &Arc<AtomicU64>,
     epoch: u64,
-    sink: &mut impl FnMut(Vec<f32>),
+    mut sink: impl FnMut(Vec<f32>),
 ) -> Result<()> {
+    let sentence = req.text;
     let sid = sid_for(model, tts, req.voice)?;
     let lang = match model.family {
         Family::Kokoro => model
@@ -285,7 +315,31 @@ fn flush(out: &mut Vec<String>, cur: &mut String, len: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{kokoro_lang, split_sentences};
+    use super::{kokoro_lang, speak, split_sentences};
+    use crate::pacing::Pacer;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn speech_is_cleaned_split_and_paced() {
+        let mut pacer = Pacer::new(1000, 1.0);
+        let (mut heard, mut out) = (Vec::new(), Vec::new());
+        speak(
+            "**Bold** one. Next.",
+            &mut pacer,
+            &AtomicU64::new(0),
+            0,
+            &mut |s| out.extend(s),
+            |sentence, sink| {
+                heard.push(sentence.to_string());
+                sink([vec![0.0; 500], vec![0.5; 10], vec![0.0; 500]].concat());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(heard, ["Bold one.", "Next."]);
+        // head 20 + speech 10 + tail 40, a 330 ms gap, then the same again.
+        assert_eq!(out.len(), 70 + 330 + 70);
+    }
 
     #[test]
     fn kokoro_voice_picks_language() {

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rodio::buffer::SamplesBuffer;
+use rodio::cpal::traits::HostTrait;
 use rodio::cpal::{BufferSize, ErrorKind};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 
@@ -30,21 +31,39 @@ impl Speaker {
                 flag.store(true, Ordering::SeqCst);
             }
         };
-        // rodio asks for a fixed 50 ms buffer (2048 samples at 44.1 kHz); some Bluetooth
-        // headphones allow at most 1024, so retry with the device's own buffer size.
-        let mut device = DeviceSinkBuilder::from_default_device()
-            .and_then(|b| {
-                b.with_error_callback(on_error.clone())
-                    .open_sink_or_fallback()
+        let open_default = |buffer: Option<BufferSize>| {
+            DeviceSinkBuilder::from_default_device().and_then(|mut b| {
+                if let Some(size) = buffer {
+                    b = b.with_buffer_size(size);
+                }
+                b.with_error_callback(on_error.clone()).open_stream()
             })
+        };
+        // rodio asks for a fixed 50 ms buffer (2048 samples at 44.1 kHz); some Bluetooth
+        // headphones allow at most 1024, so retry with the device's own buffer size, then
+        // any format of the default device, then any other device.
+        let mut device = open_default(None)
             .or_else(|first| {
-                DeviceSinkBuilder::from_default_device()
-                    .and_then(|b| {
-                        b.with_buffer_size(BufferSize::Default)
-                            .with_error_callback(on_error)
-                            .open_stream()
+                open_default(Some(BufferSize::Default))
+                    .or_else(|_| {
+                        DeviceSinkBuilder::from_default_device().and_then(|b| {
+                            b.with_error_callback(on_error.clone())
+                                .open_sink_or_fallback()
+                        })
                     })
-                    .map_err(|_| first)
+                    .ok()
+                    .or_else(|| {
+                        let mut others = rodio::cpal::default_host().output_devices().ok()?;
+                        others.find_map(|d| {
+                            DeviceSinkBuilder::from_device(d)
+                                .and_then(|b| {
+                                    b.with_error_callback(on_error.clone())
+                                        .open_sink_or_fallback()
+                                })
+                                .ok()
+                        })
+                    })
+                    .ok_or(first)
             })
             .context("no audio output device")?;
         device.log_on_drop(false);
@@ -64,12 +83,6 @@ impl Speaker {
             .append(SamplesBuffer::new(NonZero::<u16>::MIN, sr, samples));
     }
 
-    pub fn stop(&self) {
-        // rodio's clear() also pauses the player; resume so later chunks play.
-        self.player.clear();
-        self.player.play();
-    }
-
     pub fn wait(&self) {
         self.player.sleep_until_end();
     }
@@ -83,10 +96,33 @@ impl Speaker {
 /// let the Mac go to sleep.
 const IDLE_CLOSE: Duration = Duration::from_secs(5);
 
+/// What to do with an open device.
+#[derive(Debug, PartialEq)]
+enum Upkeep {
+    Keep,
+    /// Speech is playing: the quiet time starts again.
+    Busy,
+    Close,
+    /// The device died with speech still queued.
+    Lost,
+}
+
+fn upkeep(broken: bool, idle: bool, quiet: Duration) -> Upkeep {
+    match (broken, idle) {
+        (true, true) => Upkeep::Close,
+        (true, false) => Upkeep::Lost,
+        (false, false) => Upkeep::Busy,
+        (false, true) if quiet >= IDLE_CLOSE => Upkeep::Close,
+        (false, true) => Upkeep::Keep,
+    }
+}
+
 /// The daemon's speaker: opened for speech, closed again when quiet.
 #[derive(Default)]
 pub struct Output {
     state: Mutex<Option<(Speaker, Instant)>>,
+    /// The last speech was cut off because the device died.
+    lost: AtomicBool,
 }
 
 impl Output {
@@ -108,14 +144,18 @@ impl Output {
         Ok(())
     }
 
+    /// Drop the stream. `Player::clear` would wait for a dead device to drain it, forever.
     pub fn stop(&self) {
-        if let Some((s, _)) = &*self.lock() {
-            s.stop();
-        }
+        self.lock().take();
+        self.lost.store(false, Ordering::SeqCst);
     }
 
     pub fn is_idle(&self) -> bool {
         self.lock().as_ref().is_none_or(|(s, _)| s.is_idle())
+    }
+
+    pub fn was_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
     /// Close the device after `IDLE_CLOSE` of quiet, or at once when it is gone.
@@ -124,12 +164,15 @@ impl Output {
         let Some((speaker, used)) = state.as_mut() else {
             return;
         };
-        if speaker.broken.load(Ordering::SeqCst) {
-            *state = None;
-        } else if !speaker.is_idle() {
-            *used = Instant::now();
-        } else if used.elapsed() >= IDLE_CLOSE {
-            *state = None;
+        let broken = speaker.broken.load(Ordering::SeqCst);
+        match upkeep(broken, speaker.is_idle(), used.elapsed()) {
+            Upkeep::Keep => {}
+            Upkeep::Busy => *used = Instant::now(),
+            Upkeep::Close => *state = None,
+            Upkeep::Lost => {
+                self.lost.store(true, Ordering::SeqCst);
+                *state = None;
+            }
         }
     }
 }
@@ -148,4 +191,19 @@ pub fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     }
     w.finalize()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_closes_only_when_quiet_or_gone() {
+        let short = Duration::from_secs(1);
+        assert_eq!(upkeep(false, false, IDLE_CLOSE), Upkeep::Busy);
+        assert_eq!(upkeep(false, true, short), Upkeep::Keep);
+        assert_eq!(upkeep(false, true, IDLE_CLOSE), Upkeep::Close);
+        assert_eq!(upkeep(true, true, short), Upkeep::Close);
+        assert_eq!(upkeep(true, false, short), Upkeep::Lost);
+    }
 }

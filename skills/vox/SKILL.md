@@ -23,7 +23,7 @@ vox stop                              # stop current speech
 - From the agent, use `--no-wait` for anything longer than one sentence, so the `bash` call does not block for the whole speech.
 - A new `vox say` replaces the speech that is playing.
 - Speak only what the user asked to hear. vox drops Markdown marks itself; read code only when asked.
-- Each line break starts a new chunk, so lists and headings are read as separate sentences.
+- Lists and headings are read as separate sentences; wrapped lines of one sentence are joined.
 - `--speed` must be between 0.25 and 4.0.
 
 ## Models and voices
@@ -59,8 +59,7 @@ Log: `~/Library/Application Support/vox/daemon.log`. Without the daemon, `vox sa
 ## Pitfalls
 
 - vox cleans the text before it speaks: Markdown marks and emoji are dropped, a URL is read as its host name, a fenced code block is read as "Code block". To have code read out, pass it without fences.
-- `vox say` rejects an unknown option. Put `--` before text that starts with a dash and a letter.
-
+- Put `--` before text that starts with a dash and no space, such as `-- -5 degrees`.
 - `vox say --selection` and the speak hotkey press Cmd+C; the process that does it needs Accessibility access, otherwise it fails with a clear error. The clipboard is put back afterwards, with every type (text, images, files); with no selection nothing is spoken.
 - If a hotkey does nothing, another app may own the same keys: check `vox status` and `daemon.log` for `cannot register`, then pick other keys with `vox hotkeys`.
 - After editing this skill in the repository, run `vox skill install` again (the text is built into the binary), then `/reload` in Pi.

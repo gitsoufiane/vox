@@ -1,20 +1,29 @@
 //! Turn selected text (Markdown, web pages, PDFs, terminal output) into text worth reading aloud.
+//! Every pass is linear or bounded per character: a selection can be a whole large page.
+
+/// Longest link target or HTML tag looked for; keeps unclosed ones from rescanning the line.
+const MAX_MARKUP: usize = 2048;
+/// Inline code is swapped for one private-use character while the line is cleaned.
+const FIRST_SLOT: u32 = 0xE000;
+const LAST_SLOT: u32 = 0xF8FF;
 
 pub fn clean(input: &str) -> String {
-    let plain = strip_ansi(input);
+    let plain = strip_controls(input);
     let lines: Vec<&str> = plain.lines().collect();
+    let closers = fence_closers(&lines);
     let mut out: Vec<String> = Vec::new();
     // The last pushed line is running prose that the next line may continue.
     let mut open = false;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
+        let at = i;
         i += 1;
-        if let Some(fence) = ["```", "~~~"].into_iter().find(|f| line.starts_with(f)) {
-            // Without a closing fence (half a selection), keep the text that follows.
-            if let Some(end) = lines[i..].iter().position(|l| l.trim().starts_with(fence)) {
+        if fence_run(line).is_some() {
+            // A fence with no partner (half a selection) is dropped and its text kept.
+            if let Some(end) = closers[at] {
                 out.push("Code block.".into());
-                i += end + 1;
+                i = end + 1;
             }
             open = false;
             continue;
@@ -33,18 +42,46 @@ pub fn clean(input: &str) -> String {
         if text.is_empty() {
             continue;
         }
+        // shortcut: only a lowercase start continues a line, so "in the / United States" stays
+        // split; joining more needs a way to tell a wrapped line from a short list.
         let continues = block == Block::Plain && text.starts_with(char::is_lowercase);
         match out.last_mut() {
             Some(prev) if open && continues => join(prev, &text),
             _ => out.push(text),
         }
-        open = block != Block::Heading && !out.last().is_some_and(|l| ends_sentence(l));
+        open = block != Block::Heading && !out.last().is_some_and(|l| ends_line(l));
     }
     out.join("\n")
 }
 
+/// The ``` or ~~~ run that opens a fence line; None for inline ```code``` in a sentence.
+fn fence_run(line: &str) -> Option<&str> {
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = &line[..line.len() - line.trim_start_matches(mark).len()];
+    let inline = mark == '`' && line[run.len()..].contains('`');
+    (run.len() >= 3 && !inline).then_some(run)
+}
+
+/// For each line that opens a code block, the line that closes it: the next fence of the same
+/// run, if it is bare. A fence with a language name there means the first one was stray.
+fn fence_closers(lines: &[&str]) -> Vec<Option<usize>> {
+    let mut closers = vec![None; lines.len()];
+    // Walking backwards, `next` holds the following fence line of each run.
+    let mut next = std::collections::HashMap::<&str, (usize, bool)>::new();
+    for (i, line) in lines.iter().enumerate().rev() {
+        let line = line.trim();
+        if let Some(run) = fence_run(line) {
+            closers[i] = next.get(run).filter(|(_, bare)| *bare).map(|(j, _)| *j);
+            next.insert(run, (i, line == run));
+        }
+    }
+    closers
+}
+
 /// Join a hard-wrapped line, undoing a hyphenated word break ("infor-" + "mation").
 fn join(prev: &mut String, next: &str) {
+    // shortcut: a real hyphen at a line end ("well-/known") is lost too; telling them apart
+    // needs a dictionary.
     let hyphenated = prev
         .strip_suffix('-')
         .is_some_and(|p| p.ends_with(char::is_alphabetic));
@@ -56,8 +93,14 @@ fn join(prev: &mut String, next: &str) {
     prev.push_str(next);
 }
 
-fn ends_sentence(line: &str) -> bool {
-    line.ends_with(['.', '!', '?', ':', ';', '。', '！', '？'])
+/// Whether text ends a sentence, also when a quote or bracket closes after the punctuation.
+pub fn ends_sentence(text: &str) -> bool {
+    text.trim_end_matches(['"', '”', '’', '\'', ')'])
+        .ends_with(['.', '!', '?', '。', '！', '？'])
+}
+
+fn ends_line(line: &str) -> bool {
+    ends_sentence(line) || line.ends_with([':', ';'])
 }
 
 #[derive(PartialEq)]
@@ -80,9 +123,7 @@ fn strip_block(mut line: &str) -> (&str, Block) {
         .iter()
         .find_map(|m| line.strip_prefix(m))
     else {
-        let number = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let item = number > 0 && line[number..].starts_with(['.', ')']);
-        return (line, if item { Block::Item } else { Block::Plain });
+        return (line, Block::Plain);
     };
     let rest = rest.trim_start();
     let rest = ["[ ] ", "[x] ", "[X] "]
@@ -117,16 +158,34 @@ fn table_row(line: &str) -> Option<Option<String>> {
 
 /// Links, URLs, inline code, HTML tags, entities, emphasis and emoji.
 fn inline(line: &str) -> String {
-    let mut out = String::new();
-    // Text inside backticks is kept as written: "__init__" and "a*b" are names there.
-    for (i, part) in line.split('`').enumerate() {
-        if i % 2 == 1 {
-            out.push_str(part);
-        } else {
-            out.push_str(&emphasis(&urls(&tags(&links(part)))));
+    // Code is kept as written ("a*b" is a name there), but links and emphasis can wrap it.
+    let parts: Vec<&str> = line.split('`').collect();
+    let mut masked = String::new();
+    let mut code = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let slot = FIRST_SLOT + code.len() as u32;
+        match char::from_u32(slot) {
+            Some(c) if i % 2 == 1 && i + 1 < parts.len() && slot <= LAST_SLOT => {
+                masked.push(c);
+                code.push(urls(part));
+            }
+            _ => masked.push_str(part),
         }
     }
-    let out = entities(&out);
+    let mut out = emphasis(&urls(&tags(&links(&masked))));
+    out = entities(&out);
+    if !code.is_empty() {
+        out = out.chars().fold(String::new(), |mut s, c| {
+            match (c as u32)
+                .checked_sub(FIRST_SLOT)
+                .and_then(|i| code.get(i as usize))
+            {
+                Some(text) => s.push_str(text),
+                None => s.push(c),
+            }
+            s
+        });
+    }
     let words: Vec<String> = out
         .split_whitespace()
         .map(|w| w.chars().filter(|&c| !is_emoji(c)).collect::<String>())
@@ -135,13 +194,28 @@ fn inline(line: &str) -> String {
     words.join(" ")
 }
 
+/// Byte offset of the first `close` that is not paired with an `open`, within `MAX_MARKUP`.
+fn closing(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in s.char_indices().take_while(|(i, _)| *i < MAX_MARKUP) {
+        if c == close && depth == 0 {
+            return Some(i);
+        } else if c == close {
+            depth -= 1;
+        } else if c == open {
+            depth += 1;
+        }
+    }
+    None
+}
+
 /// `[label](target)` and `![alt](target)` become the label.
 fn links(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(mid) = rest.find("](") {
         let (head, tail) = (&rest[..mid], &rest[mid + 2..]);
-        let (Some(open), Some(close)) = (head.rfind('['), closing_paren(tail)) else {
+        let (Some(open), Some(close)) = (head.rfind('['), closing(tail, '(', ')')) else {
             out.push_str(&rest[..mid + 2]);
             rest = tail;
             continue;
@@ -155,44 +229,42 @@ fn links(s: &str) -> String {
     out
 }
 
-fn closing_paren(s: &str) -> Option<usize> {
-    let mut depth = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' if depth == 0 => return Some(i),
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Read a web address as its host name only.
+/// Read a web address as its host name only, without any user name, token or path.
 fn urls(s: &str) -> String {
+    // Same byte length as `s`, so positions found here are valid there.
+    let lower = s.to_ascii_lowercase();
     let mut out = String::new();
-    let mut rest = s;
-    while let Some(start) = ["https://", "http://"]
-        .iter()
-        .filter_map(|p| rest.find(p))
-        .min()
-    {
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || "<>\"".contains(c))
-            .unwrap_or(tail.len());
-        let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
-        let address = url.split_once("://").map_or("", |(_, a)| a);
+    let mut done = 0;
+    for (colon, _) in lower.match_indices("://") {
+        let before = &lower[..colon];
+        let Some(scheme) = ["https", "http"].iter().find(|p| before.ends_with(**p)) else {
+            continue;
+        };
+        let start = colon - scheme.len();
+        if start < done {
+            continue;
+        }
+        let address = &s[colon + 3..];
+        // Stop at CJK text and punctuation such as "，" or "—"; accented letters stay.
+        let end = address
+            .find(|c: char| {
+                c.is_whitespace()
+                    || "<>\"".contains(c)
+                    || (!c.is_ascii() && !(c.is_alphabetic() && u32::from(c) < 0x3000))
+            })
+            .unwrap_or(address.len());
+        let address = address[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
         let host = address.split(['/', '?', '#']).next().unwrap_or("");
+        let host = host.rsplit('@').next().unwrap_or("");
+        out.push_str(&s[done..start]);
         out.push_str(host.strip_prefix("www.").unwrap_or(host));
-        rest = &tail[url.len()..];
+        done = colon + 3 + address.len();
     }
-    out.push_str(rest);
+    out.push_str(&s[done..]);
     out
 }
 
-/// Drop known HTML tags only, so "2 < 3" and `Vec<String>` stay.
+/// Drop known HTML tags only, so "2 < 3", "a<b && c>d" and `Vec<String>` stay.
 fn tags(s: &str) -> String {
     const NAMES: &[&str] = &[
         "a",
@@ -233,25 +305,21 @@ fn tags(s: &str) -> String {
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        let name: String = tail[1..]
-            .trim_start_matches('/')
-            .chars()
-            .take_while(char::is_ascii_alphanumeric)
-            .collect();
-        let after = tail[1..].trim_start_matches('/')[name.len()..]
-            .chars()
-            .next();
-        let known = NAMES.contains(&name.to_ascii_lowercase().as_str())
-            && after.is_some_and(|c| c == '>' || c == '/' || c == ' ');
-        match tail.find('>') {
-            Some(end) if known => {
-                out.push(' ');
-                rest = &tail[end + 1..];
-            }
+        let inside = closing(&tail[1..], '\0', '>').map(|end| (&tail[1..end + 1], end + 2));
+        match inside {
             // "<https://…>": drop both brackets and leave the address for `urls`.
-            Some(end) if tail.starts_with("<http") => {
-                out.push_str(&tail[1..end]);
-                rest = &tail[end + 1..];
+            Some((address, after)) if address.starts_with("http") => {
+                out.push_str(address);
+                rest = &tail[after..];
+            }
+            Some((tag, after)) if is_tag(tag, NAMES) => {
+                rest = &tail[after..];
+                // A removed tag must not leave a space before punctuation.
+                if rest.starts_with(['.', ',']) {
+                    out.truncate(out.trim_end().len());
+                } else {
+                    out.push(' ');
+                }
             }
             _ => {
                 out.push('<');
@@ -260,8 +328,19 @@ fn tags(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    // A removed tag must not leave a space before punctuation.
-    out.replace(" .", ".").replace(" ,", ",")
+    out
+}
+
+/// `inside` is what stands between `<` and `>`: a known name, then nothing or attributes.
+fn is_tag(inside: &str, names: &[&str]) -> bool {
+    let inside = inside.strip_prefix('/').unwrap_or(inside);
+    let len = inside
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(inside.len());
+    let (name, attrs) = inside.split_at(len);
+    let attrs = attrs.trim().trim_end_matches('/');
+    let attributes = attrs.starts_with(|c: char| c.is_ascii_alphabetic()) && attrs.contains('=');
+    names.contains(&name.to_ascii_lowercase().as_str()) && (attrs.is_empty() || attributes)
 }
 
 fn entities(s: &str) -> String {
@@ -273,41 +352,48 @@ fn entities(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Remove `**`, `__`, `~~` and paired `*` markers; a lone `*` (as in "5 * 3") stays.
+/// Remove paired `**`, `__`, `~~` and `*`. A pair opens after a non-word and closes before
+/// one, so "5 * 3", "2**10" and "**kwargs" stay.
 fn emphasis(s: &str) -> String {
-    let mut s = s.to_string();
-    for mark in ["**", "__", "~~"] {
-        if s.matches(mark).count() >= 2 {
-            s = s.replace(mark, "");
-        }
+    let mut chars: Vec<char> = s.chars().collect();
+    for mark in ["***", "**", "__", "~~", "*"] {
+        chars = unpair(&chars, &mark.chars().collect::<Vec<_>>());
     }
-    let chars: Vec<char> = s.chars().collect();
-    let word = |i: Option<usize>| {
-        i.and_then(|i| chars.get(i))
-            .is_some_and(|c| c.is_alphanumeric())
-    };
-    let solid = |i: Option<usize>| {
-        i.and_then(|i| chars.get(i))
-            .is_some_and(|c| !c.is_whitespace())
-    };
-    let mut drop = Vec::new();
+    chars.into_iter().collect()
+}
+
+fn unpair(chars: &[char], mark: &[char]) -> Vec<char> {
+    let n = mark.len();
+    let word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
+    let solid = |i: usize| chars.get(i).is_some_and(|c| !c.is_whitespace());
+    let mut drop = vec![false; chars.len()];
     let mut opened = None;
-    for (i, _) in chars.iter().enumerate().filter(|(_, c)| **c == '*') {
-        let (before, after) = (i.checked_sub(1), Some(i + 1));
+    let mut i = 0;
+    while i + n <= chars.len() {
+        // A mark inside a longer run ("2**10" for "*") is not this mark.
+        let longer = i.checked_sub(1).is_some_and(|p| chars[p] == mark[0])
+            || chars.get(i + n) == Some(&mark[0]);
+        if chars[i..i + n] != *mark || longer {
+            i += 1;
+            continue;
+        }
+        let before = i.checked_sub(1);
         match opened {
-            Some(start) if solid(before) && !word(after) => {
-                drop.extend([start, i]);
+            Some(start) if before.is_some_and(solid) && !word(i + n) => {
+                drop[start..start + n].fill(true);
+                drop[i..i + n].fill(true);
                 opened = None;
             }
-            _ if !word(before) && solid(after) => opened = Some(i),
+            _ if !before.is_some_and(word) && solid(i + n) => opened = Some(i),
             _ => {}
         }
+        i += n;
     }
     chars
         .iter()
-        .enumerate()
-        .filter(|(i, _)| !drop.contains(i))
-        .map(|(_, c)| *c)
+        .zip(drop)
+        .filter(|(_, dropped)| !dropped)
+        .map(|(c, _)| *c)
         .collect()
 }
 
@@ -316,17 +402,34 @@ fn is_emoji(c: char) -> bool {
         0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE00..=0xFE0F | 0x200D | 0x20E3)
 }
 
-/// Remove terminal colour and cursor codes, and other control characters.
-fn strip_ansi(s: &str) -> String {
+/// Remove terminal escape sequences and control characters; page and line breaks stay breaks.
+fn strip_controls(s: &str) -> String {
+    let s = s.replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.next() == Some('[') {
-                chars.by_ref().find(|c| ('@'..='~').contains(c));
-            }
-        } else if !c.is_control() || c == '\n' || c == '\t' {
-            out.push(c);
+        match c {
+            '\u{1b}' => match chars.next() {
+                // Colours and cursor moves end at a letter or symbol.
+                Some('[') => {
+                    chars.by_ref().find(|c| ('@'..='~').contains(c));
+                }
+                // Window titles and links end at BEL or ESC \.
+                Some(']') => {
+                    let end = chars.by_ref().find(|c| matches!(c, '\u{7}' | '\u{1b}'));
+                    if end == Some('\u{1b}') {
+                        chars.next();
+                    }
+                }
+                Some('(' | ')') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\n' | '\r' | '\u{b}' | '\u{c}' => out.push('\n'),
+            '\t' => out.push(c),
+            c if c.is_control() || (FIRST_SLOT..=LAST_SLOT).contains(&u32::from(c)) => {}
+            c => out.push(c),
         }
     }
     out
@@ -334,17 +437,21 @@ fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, ends_sentence};
 
     #[test]
     fn keeps_text_that_only_looks_like_markup() {
         for text in [
             "5 * 3 * 2 is 30.",
             "2 < 3 and 4 > 1.",
+            "if a<b && c>d then stop.",
+            "2**10 is 1024 and 3**2 is 9.",
+            "Pass **args and **kwargs here.",
             "I like C# and F#.",
             "-5 degrees today.",
             "Rename snake_case_name now.",
             "Use Vec<String> here.",
+            "Edit the .env file, then run ./build.sh on .NET now.",
             "See [1] and (2).",
             "#hashtag stays.",
         ] {
@@ -359,33 +466,104 @@ mod tests {
     #[test]
     fn removes_markdown_and_web_noise() {
         assert_eq!(clean("## A **bold** *move*"), "A bold move");
+        assert_eq!(clean("__very__ ~~old~~ new"), "very old new");
+        assert_eq!(clean("***all*** of it"), "all of it");
         assert_eq!(
             clean("> - [x] Read [the guide](https://a.io/x_(y))"),
             "Read the guide"
         );
-        assert_eq!(
-            clean("Go to <https://www.example.com/a?b=1>."),
-            "Go to example.com."
-        );
+        assert_eq!(clean("Look ![the chart](a.png)."), "Look the chart.");
+        assert_eq!(clean("See [`clean`](src/text.rs) now."), "See clean now.");
+        assert_eq!(clean("**very `important`**"), "very important");
+        assert_eq!(clean("<p>The <b>bold</b>.</p>"), "The bold.");
+        assert_eq!(clean("<a href=\"x\">here</a> now"), "here now");
         assert_eq!(clean("Fish &amp; chips \u{1f35f}"), "Fish & chips");
-        assert_eq!(clean("\u{1b}[1;31mfailed\u{1b}[0m"), "failed");
         assert_eq!(clean("| a | b |\n|---|---|\n| 1 | 2 |"), "a, b.\n1, 2.");
+    }
+
+    #[test]
+    fn reads_only_the_host_of_an_address() {
+        for (text, spoken) in [
+            (
+                "Go to <https://www.example.com/a?b=1>.",
+                "Go to example.com.",
+            ),
+            ("See http://a.io/x, http://b.io/y.", "See a.io, b.io."),
+            (
+                "clone https://oauth2:ghp_X@github.com/a.git",
+                "clone github.com",
+            ),
+            ("HTTPS://x.io/p?token=abc", "x.io"),
+            ("run `curl https://x.io/?t=S` now", "run curl x.io now"),
+            (
+                "详情见 https://a.com/x，然后重启。",
+                "详情见 a.com，然后重启。",
+            ),
+            ("see https://a.com/x—then go", "see a.com—then go"),
+            ("https://a.com/café/menu", "a.com"),
+        ] {
+            assert_eq!(clean(text), spoken);
+        }
     }
 
     #[test]
     fn code_fences_need_both_ends() {
         assert_eq!(clean("A.\n```\nx = 1\n```\nB."), "A.\nCode block.\nB.");
+        assert_eq!(clean("A.\n~~~sh\nrm x\n~~~\nB."), "A.\nCode block.\nB.");
+        assert_eq!(clean("````\n```py\n````\nB."), "Code block.\nB.");
         assert_eq!(clean("```\nstill read this"), "still read this");
+        // A sentence that starts with inline code is not a fence.
+        assert_eq!(
+            clean("```ls``` lists files.\nKeep me.\n```\ncode\n```"),
+            "ls lists files.\nKeep me.\nCode block."
+        );
+        // A selection that starts inside a block: its closing fence must not eat the prose.
+        assert_eq!(
+            clean("x = 1\n```\nImportant prose.\n```py\ny = 2\n```\nEnd."),
+            "x = 1\nImportant prose.\nCode block.\nEnd."
+        );
     }
 
     #[test]
     fn joins_wrapped_prose_but_not_lists_or_headings() {
         assert_eq!(clean("an infor-\nmation desk"), "an information desk");
-        assert_eq!(clean("one long\nline."), "one long line.");
+        assert_eq!(clean("range 5-\nten"), "range 5- ten");
+        assert_eq!(clean("one long\r\nline."), "one long line.");
         assert_eq!(clean("# Title\nbody"), "Title\nbody");
         assert_eq!(clean("- first\n- second"), "first\nsecond");
+        assert_eq!(
+            clean("He said \"Stop.\"\nand left"),
+            "He said \"Stop.\"\nand left"
+        );
         assert_eq!(clean("Done.\nnext"), "Done.\nnext");
         assert_eq!(clean("para\n\nother"), "para\nother");
+        assert_eq!(clean("a row\n| a |\nb"), "a row\na.\nb");
+    }
+
+    #[test]
+    fn removes_terminal_codes_and_keeps_breaks() {
+        assert_eq!(clean("\u{1b}[1;31mfailed\u{1b}[0m"), "failed");
+        assert_eq!(
+            clean("\u{1b}]8;;http://a.com\u{7}link\u{1b}]8;;\u{1b}\\ \u{1b}(Bok\u{0}"),
+            "link ok"
+        );
+        assert_eq!(clean("Old\rMac\u{c}Page"), "Old\nMac\nPage");
+    }
+
+    #[test]
+    fn sentence_ends_allow_closing_marks() {
+        assert!(ends_sentence("(Done.)"));
+        assert!(!ends_sentence("Title"));
+    }
+
+    #[test]
+    fn large_hostile_input_stays_fast() {
+        let start = std::time::Instant::now();
+        for unit in ["[a](", "*a* ", "http://a ", "<a ", "```x\n", "a` "] {
+            clean(&unit.repeat(400_000 / unit.len()));
+        }
+        // The quadratic version took over a minute in release mode.
+        assert!(start.elapsed().as_secs() < 30);
     }
 
     #[test]

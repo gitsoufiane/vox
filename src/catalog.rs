@@ -266,7 +266,7 @@ pub const MODELS: &[Model] = &[
         archive: "vits-piper-en_US-lessac-medium-int8",
         family: Family::Piper,
         size_mb: 20,
-        about: "Piper en_US lessac medium int8, smallest, one voice",
+        about: "Piper en_US lessac medium int8, smallest, research use only",
         voices: &[],
         sha256: "f1c6d0295cf16087b05f80fdca5b44daca5cd78e2c425d419a42ba34929805f9",
     },

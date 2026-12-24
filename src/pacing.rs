@@ -67,10 +67,11 @@ impl Pacer {
         if !tail.is_empty() {
             sink(tail);
         }
-        let full = sentence
-            .trim_end_matches(['"', '”', '’', '\'', ')'])
-            .ends_with(['.', '!', '?', '。', '！', '？']);
-        let ms = if full { SENTENCE_GAP_MS } else { BREAK_GAP_MS };
+        let ms = if crate::text::ends_sentence(sentence) {
+            SENTENCE_GAP_MS
+        } else {
+            BREAK_GAP_MS
+        };
         self.gap = self.samples((ms as f32 / self.speed) as u32);
         self.started = false;
     }

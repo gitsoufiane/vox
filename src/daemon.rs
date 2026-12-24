@@ -219,9 +219,15 @@ fn handle(conn: UnixStream, shared: &Shared) -> Result<()> {
                     while !shared.speaker.is_idle() && current() {
                         std::thread::sleep(Duration::from_millis(30));
                     }
+                    let lost = current() && shared.speaker.was_lost();
                     Reply {
-                        ok: true,
-                        msg: if current() { "done" } else { "interrupted" }.into(),
+                        ok: !lost,
+                        msg: match (lost, current()) {
+                            (true, _) => "the audio device was lost",
+                            (false, true) => "done",
+                            (false, false) => "interrupted",
+                        }
+                        .into(),
                     }
                 }
                 _ => Reply {
