@@ -1,14 +1,14 @@
 {
   "name": "vox",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "description": "Fast local text-to-speech CLI and daemon for macOS (builds the Rust binary on install)",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "repository": "github:gitsoufiane/vox",
   "os": ["darwin"],
   "cpu": ["arm64"],
   "bin": { "vox": "npm/vox" },
-  "files": ["npm/", "src/", "skills/", "Cargo.toml", "Cargo.lock", "README.md"],
+  "files": ["npm/", "src/", "skills/", "THIRD_PARTY.md", "Cargo.toml", "Cargo.lock", "README.md"],
   "scripts": {
     "install": "cargo build --release --locked"
   }

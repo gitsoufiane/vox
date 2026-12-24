@@ -1,9 +1,10 @@
 [package]
 name = "vox"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Fast local text-to-speech CLI and daemon for macOS (sherpa-onnx)"
-license = "MIT"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/gitsoufiane/vox"
 
 [dependencies]
 anyhow = "1.0.105"

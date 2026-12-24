@@ -275,7 +275,7 @@ pub const MODELS: &[Model] = &[
         archive: "vits-piper-en_US-ryan-high-int8",
         family: Family::Piper,
         size_mb: 33,
-        about: "Piper en_US ryan high int8, one male voice",
+        about: "Piper en_US ryan high int8, one male voice, non-commercial",
         voices: &[],
         sha256: "df13fc140db80fd586e98834cad703a8988c1004748daa068dd07a59e502013e",
     },

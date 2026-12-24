@@ -71,7 +71,7 @@ vox status
 | `kitten-nano` | 30 MB | 8 English voices |
 | `kitten-mini` | 64 MB | 8 English voices |
 | `piper-lessac` | 20 MB | one voice, fastest |
-| `piper-ryan` | 33 MB | one male voice |
+| `piper-ryan` | 33 MB | one male voice; non-commercial use only |
 | `supertonic` | 123 MB | 44.1 kHz, 10 numbered voices, English only in vox |
 | `breeze` | 7630 MB | [Breeze TTS 2](https://huggingface.co/BreezeBlue/Breeze-TTS-2) MLX, voices `woman`, `man`; research and non-commercial use only |
 
@@ -97,6 +97,18 @@ To add a model, add an entry to `MODELS` in `src/catalog.rs` with the release ar
 | phonon | 0.02 s | 0.03 s | 33x |
 
 With the daemon running, `vox say --no-wait` returns after about 0.3 s, when the first sentence is queued.
+
+## Privacy
+
+Speech is generated on your Mac. vox has no telemetry, and it never sends your text anywhere. It uses the network only to build and to download the models you ask for (GitHub and Hugging Face; `breeze` also fetches Python packages through `uv`). Error messages in the daemon log give the length of a sentence, not its text.
+
+## What is read aloud
+
+Selected text is cleaned before it is spoken: Markdown marks, table borders, emoji and terminal color codes are dropped, a web address is read as its host name, a fenced code block is read as "Code block", and lines wrapped by a PDF or an email are joined.
+
+## License
+
+vox is free software under the [GNU General Public License v3.0 or later](LICENSE). It links eSpeak NG (GPL) through `piper-phonemize`. Each model has its own license: see [THIRD_PARTY.md](THIRD_PARTY.md) before you use one commercially.
 
 ## Files
 
