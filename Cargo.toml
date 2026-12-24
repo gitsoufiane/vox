@@ -1,6 +1,6 @@
 [package]
 name = "vox"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Fast local text-to-speech CLI and daemon for macOS (sherpa-onnx)"
 license = "GPL-3.0-or-later"

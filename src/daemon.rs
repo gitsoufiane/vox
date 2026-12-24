@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -87,10 +88,22 @@ pub fn serve() -> Result<()> {
 
     {
         let shared = shared.clone();
+        // Only launchd starts us again, so only its daemon may exit to pick up an upgrade.
+        let exe = std::env::var("XPC_SERVICE_NAME")
+            .is_ok_and(|n| n == crate::LAUNCHD_LABEL)
+            .then(std::env::current_exe)
+            .and_then(Result::ok);
+        let started = exe.as_deref().and_then(identity);
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 shared.speaker.release_if_idle();
+                let now = exe.as_deref().and_then(identity);
+                if replaced(started.as_ref(), now.as_ref()) && !shared.is_talking() {
+                    eprintln!("vox daemon: vox was upgraded; restarting");
+                    // A failed exit status makes launchd start the new binary.
+                    std::process::exit(1);
+                }
             }
         });
     }
@@ -180,6 +193,18 @@ impl Shared {
     pub fn say(&self, text: String) -> Result<()> {
         self.start(text, None, None, None).map(|_| ())
     }
+}
+
+/// The file behind `exe`, which `brew upgrade` repoints to another one.
+fn identity(exe: &Path) -> Option<(PathBuf, u64)> {
+    let path = std::fs::canonicalize(exe).ok()?;
+    let inode = std::fs::metadata(&path).ok()?.ino();
+    Some((path, inode))
+}
+
+/// A missing file is not an upgrade: it can be half-way through one.
+fn replaced(started: Option<&(PathBuf, u64)>, now: Option<&(PathBuf, u64)>) -> bool {
+    matches!((started, now), (Some(a), Some(b)) if a != b)
 }
 
 fn talking(speaker_idle: bool, working: u64, current: u64) -> bool {
@@ -371,6 +396,16 @@ mod tests {
             !talking(true, 3, 4),
             "stopped, even if the engine is still busy"
         );
+    }
+
+    #[test]
+    fn only_another_existing_binary_counts_as_an_upgrade() {
+        let old = (PathBuf::from("/Cellar/vox/1/bin/vox"), 1);
+        let new = (PathBuf::from("/Cellar/vox/2/bin/vox"), 2);
+        assert!(replaced(Some(&old), Some(&new)));
+        assert!(!replaced(Some(&old), Some(&old.clone())));
+        assert!(!replaced(Some(&old), None));
+        assert!(!replaced(None, Some(&new)));
     }
 
     #[test]

@@ -24,6 +24,15 @@ npm install -g github:gitsoufiane/vox --allow-git=all --allow-scripts=github:git
 
 From a checkout: `cargo install --path . --locked`.
 
+## Upgrade
+
+```bash
+brew update
+brew upgrade vox
+```
+
+From 0.5.0 on, the daemon restarts itself when idle after an upgrade. From an older version, run `vox daemon install` once. If the selection hotkey stops working after an upgrade, turn `vox` off and on again in System Settings > Privacy & Security > Accessibility: macOS ties that permission to the exact binary.
+
 Then, for any of these:
 
 ```bash
