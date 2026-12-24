@@ -5,6 +5,7 @@ mod daemon;
 mod engine;
 mod hotkeys;
 mod mac;
+mod pacing;
 mod phonon;
 mod pick;
 mod store;

@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig};
 
 use crate::catalog::{Family, Model};
+use crate::pacing::Pacer;
 use crate::store;
 
 pub struct Engine {
@@ -74,18 +75,6 @@ impl Engine {
         }
     }
 
-    fn sid_for(model: &Model, tts: &OfflineTts, voice: Option<&str>) -> Result<i32> {
-        let sid = model.voice_index(voice.unwrap_or(model.default_voice()))? as i32;
-        let n = tts.num_speakers().max(1);
-        if sid >= n {
-            bail!(
-                "voice id {sid} is out of range: {} has {n} voices",
-                model.id
-            );
-        }
-        Ok(sid)
-    }
-
     /// Speak `req.text` sentence by sentence and pass each chunk of samples to `sink`.
     /// Stops early when `cancel` no longer equals `epoch`.
     pub fn synth(
@@ -96,94 +85,117 @@ impl Engine {
         mut sink: impl FnMut(Vec<f32>),
     ) -> Result<()> {
         let model = self.model;
-        let sentences = split_sentences(&crate::text::clean(req.text));
-        let (tts, model_lang) = match &mut self.backend {
-            Backend::Sherpa { tts, lang } => (&*tts, &*lang),
-            Backend::Phonon(p) => {
-                p.set_speed(req.speed)?;
-                let index = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
-                let voice = model.voices[index];
-                for sentence in sentences {
-                    if cancel.load(Ordering::SeqCst) != epoch {
-                        return Ok(());
-                    }
-                    p.synth(&sentence, voice, cancel, epoch, &mut sink)?;
-                }
-                return Ok(());
+        let mut pacer = Pacer::new(self.sample_rate(), req.speed);
+        match &mut self.backend {
+            Backend::Phonon(p) => p.set_speed(req.speed)?,
+            // shortcut: mlx-audio's Breeze has no speed control, so `speed` only scales the
+            // pauses; add time stretching if a user needs it.
+            Backend::Breeze(_) if req.speed != 1.0 => {
+                eprintln!("vox: breeze ignores speed {}", req.speed)
             }
-            Backend::Breeze(b) => {
-                // shortcut: mlx-audio's Breeze has no speed control, so `speed` is unused;
-                // add time stretching if a user needs it.
-                if req.speed != 1.0 {
-                    eprintln!("vox: breeze ignores speed {}", req.speed);
-                }
-                let voice = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
-                for sentence in sentences {
-                    if cancel.load(Ordering::SeqCst) != epoch {
-                        return Ok(());
-                    }
-                    b.synth(&sentence, voice, cancel, epoch, &mut sink)?;
-                }
-                return Ok(());
-            }
-        };
-        let sid = Self::sid_for(model, tts, req.voice)?;
-        let lang = match model.family {
-            Family::Kokoro => model
-                .voices
-                .get(sid as usize)
-                .and_then(|v| kokoro_lang(v))
-                .unwrap_or(model_lang),
-            _ => model_lang,
-        };
-        let extra = (model.family == Family::Supertonic)
-            .then(|| [("lang".to_string(), serde_json::json!("en"))].into());
-        for sentence in sentences {
+            _ => {}
+        }
+        for sentence in split_sentences(&crate::text::clean(req.text)) {
             if cancel.load(Ordering::SeqCst) != epoch {
                 return Ok(());
             }
-            let phonemes = if model.needs_phonemes() {
-                let r = piper_phonemize::phonemize(&sentence, lang).context("phonemizer failed")?;
-                let v: Vec<Vec<i32>> = (0..r.num_sentences())
-                    .filter_map(|i| r.get_phonemes(i))
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                if v.is_empty() {
-                    continue;
+            let mut paced = |samples| pacer.push(samples, &mut sink);
+            match &mut self.backend {
+                Backend::Phonon(p) => {
+                    let index = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
+                    p.synth(&sentence, model.voices[index], cancel, epoch, &mut paced)?;
                 }
-                Some(v)
-            } else {
-                None
-            };
-            let cfg = GenerationConfig {
-                sid,
-                speed: req.speed,
-                phoneme_codepoints: phonemes,
-                extra: extra.clone(),
-                ..Default::default()
-            };
-            let c = cancel.clone();
-            let audio = tts.generate_with_config(
-                &sentence,
-                &cfg,
-                Some(move |_: &[f32], _: f32| c.load(Ordering::SeqCst) == epoch),
-            );
+                Backend::Breeze(b) => {
+                    let voice = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
+                    b.synth(&sentence, voice, cancel, epoch, &mut paced)?;
+                }
+                Backend::Sherpa { tts, lang } => {
+                    sherpa_sentence(model, tts, lang, req, &sentence, cancel, epoch, &mut paced)?;
+                }
+            }
             if cancel.load(Ordering::SeqCst) != epoch {
                 return Ok(());
             }
-            match audio {
-                Some(a) if !a.samples().is_empty() => sink(a.samples().to_vec()),
-                Some(_) => {}
-                // Not the text itself: it can be a selected secret, and errors reach daemon.log.
-                None => bail!(
-                    "{} could not speak a {}-character sentence",
-                    model.id,
-                    sentence.chars().count()
-                ),
-            }
+            pacer.end(&sentence, &mut sink);
         }
         Ok(())
     }
+}
+
+fn sid_for(model: &Model, tts: &OfflineTts, voice: Option<&str>) -> Result<i32> {
+    let sid = model.voice_index(voice.unwrap_or(model.default_voice()))? as i32;
+    let n = tts.num_speakers().max(1);
+    if sid >= n {
+        bail!(
+            "voice id {sid} is out of range: {} has {n} voices",
+            model.id
+        );
+    }
+    Ok(sid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sherpa_sentence(
+    model: &Model,
+    tts: &OfflineTts,
+    model_lang: &str,
+    req: &Request,
+    sentence: &str,
+    cancel: &Arc<AtomicU64>,
+    epoch: u64,
+    sink: &mut impl FnMut(Vec<f32>),
+) -> Result<()> {
+    let sid = sid_for(model, tts, req.voice)?;
+    let lang = match model.family {
+        Family::Kokoro => model
+            .voices
+            .get(sid as usize)
+            .and_then(|v| kokoro_lang(v))
+            .unwrap_or(model_lang),
+        _ => model_lang,
+    };
+    let extra = (model.family == Family::Supertonic)
+        .then(|| [("lang".to_string(), serde_json::json!("en"))].into());
+    let phonemes = if model.needs_phonemes() {
+        let r = piper_phonemize::phonemize(sentence, lang).context("phonemizer failed")?;
+        let v: Vec<Vec<i32>> = (0..r.num_sentences())
+            .filter_map(|i| r.get_phonemes(i))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if v.is_empty() {
+            return Ok(());
+        }
+        Some(v)
+    } else {
+        None
+    };
+    let cfg = GenerationConfig {
+        sid,
+        speed: req.speed,
+        phoneme_codepoints: phonemes,
+        extra,
+        ..Default::default()
+    };
+    let c = cancel.clone();
+    let audio = tts.generate_with_config(
+        sentence,
+        &cfg,
+        Some(move |_: &[f32], _: f32| c.load(Ordering::SeqCst) == epoch),
+    );
+    if cancel.load(Ordering::SeqCst) != epoch {
+        return Ok(());
+    }
+    match audio {
+        Some(a) if !a.samples().is_empty() => sink(a.samples().to_vec()),
+        Some(_) => {}
+        // Not the text itself: it can be a selected secret, and errors reach daemon.log.
+        None => bail!(
+            "{} could not speak a {}-character sentence",
+            model.id,
+            sentence.chars().count()
+        ),
+    }
+    Ok(())
 }
 
 /// eSpeak language for a Kokoro voice, from the first letter of its name.
