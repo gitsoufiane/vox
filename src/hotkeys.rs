@@ -27,6 +27,7 @@ pub fn run_main_loop(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
     // Carbon hotkey events arrive through the NSApplication event loop; a bare CFRunLoop never gets them.
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let menu_bar = crate::menubar::install(mtm, shared.clone());
     let manager = GlobalHotKeyManager::new().context("cannot start the hotkey manager")?;
     let speak = register(&manager, "speak", &cfg.hotkey_speak);
     let stop = register(&manager, "stop", &cfg.hotkey_stop);
@@ -80,6 +81,7 @@ pub fn run_main_loop(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
     }));
 
     app.run();
+    drop(menu_bar);
     drop(manager);
     Ok(())
 }

@@ -46,6 +46,10 @@ Catalog ids: `phonon` (default; Gradium Phonon 31M, English, fastest, voices `de
 - Any app: select text, press Ctrl+Option+S; Ctrl+Option+X stops. The vox daemon registers these keys itself (no skhd). Copying the selection needs Accessibility access for the `vox` binary (`which vox`, for Homebrew `$(brew --prefix)/bin/vox`).
 - `vox hotkeys` shows the keys and opens the Accessibility pane. `vox hotkeys --speak ctrl+alt+r --stop ""` changes them (`""` turns one off); then run `vox daemon install` to restart the daemon.
 
+## Menu bar
+
+The daemon shows a menu bar icon: a waveform when idle, a speaker while talking, with Stop Speaking and Quit vox.
+
 ## Daemon
 
 ```bash

@@ -117,6 +117,10 @@ vox is free software under the [GNU General Public License v3.0 or later](LICENS
 - Daemon log: `daemon.log` in the same folder.
 - Launch agent: `~/Library/LaunchAgents/dev.vox.daemon.plist`.
 
+## Menu bar
+
+While the daemon runs, vox shows a waveform icon in the menu bar. It turns into a speaker while vox is talking. The menu has Stop Speaking and Quit vox; after Quit the daemon stays off until the next login or `vox daemon install`.
+
 ## Global hotkeys
 
 The daemon registers two keys with the macOS Carbon hotkey API (`global-hotkey` crate), so no extra tool is needed:

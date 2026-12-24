@@ -82,6 +82,7 @@ pub fn serve() -> Result<()> {
         current: Mutex::new(engine.model.id.to_string()),
         tx,
         hotkeys: Mutex::new(String::new()),
+        working: AtomicU64::new(0),
     });
 
     {
@@ -125,12 +126,30 @@ pub struct Shared {
     current: Mutex<String>,
     tx: Sender<Job>,
     pub hotkeys: Mutex<String>,
+    /// Epoch of the job the worker is on; 0 when it has none.
+    working: AtomicU64,
 }
 
 impl Shared {
     pub fn stop(&self) {
         self.cancel.fetch_add(1, Ordering::SeqCst);
         self.speaker.stop();
+    }
+
+    /// Audio is playing, or a request that was not stopped is still being generated.
+    pub fn is_talking(&self) -> bool {
+        talking(
+            self.speaker.is_idle(),
+            self.working.load(Ordering::SeqCst),
+            self.cancel.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Stop speaking and end the daemon.
+    pub fn quit(&self) -> ! {
+        self.stop();
+        let _ = std::fs::remove_file(store::socket_path());
+        std::process::exit(0);
     }
 
     /// Queue text and return the receiver that reports the first chunk and the end.
@@ -161,6 +180,10 @@ impl Shared {
     pub fn say(&self, text: String) -> Result<()> {
         self.start(text, None, None, None).map(|_| ())
     }
+}
+
+fn talking(speaker_idle: bool, working: u64, current: u64) -> bool {
+    !speaker_idle || (working != 0 && working == current)
 }
 
 fn handle(conn: UnixStream, shared: &Shared) -> Result<()> {
@@ -196,8 +219,7 @@ fn handle(conn: UnixStream, shared: &Shared) -> Result<()> {
                     msg: "bye".into(),
                 },
             )?;
-            let _ = std::fs::remove_file(store::socket_path());
-            std::process::exit(0);
+            shared.quit();
         }
         Ok(Msg::Say {
             text,
@@ -254,7 +276,9 @@ fn worker(mut engine: Engine, cfg: Config, rx: mpsc::Receiver<Job>, shared: &Sha
                 cfg.clone()
             }
         };
+        shared.working.store(job.epoch, Ordering::SeqCst);
         let result = run_job(&mut engine, &cfg, &job, shared);
+        shared.working.store(0, Ordering::SeqCst);
         if let Err(e) = &result {
             eprintln!("vox daemon: {e:#}");
         }
@@ -338,6 +362,17 @@ mod tests {
 
     // An old daemon keeps running after `brew upgrade` until it restarts, so the wire
     // format must stay readable in both directions.
+    #[test]
+    fn talking_while_playing_or_generating_a_live_request() {
+        assert!(!talking(true, 0, 0), "nothing has happened yet");
+        assert!(talking(false, 0, 3), "audio is still playing");
+        assert!(talking(true, 3, 3), "generating before the first audio");
+        assert!(
+            !talking(true, 3, 4),
+            "stopped, even if the engine is still busy"
+        );
+    }
+
     #[test]
     fn wire_format_is_stable() {
         let say = Msg::Say {
