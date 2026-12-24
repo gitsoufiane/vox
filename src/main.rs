@@ -1,4 +1,5 @@
 mod audio;
+mod breeze;
 mod catalog;
 mod daemon;
 mod engine;
@@ -624,14 +625,20 @@ fn launchd_install() -> Result<()> {
     std::fs::write(&path, plist)?;
     launchctl(&["bootstrap", &domain, &path.to_string_lossy()])?;
     println!("daemon starts at login: {}", path.display());
-    for _ in 0..50 {
+    // Breeze loads 7.6 GB into memory before the daemon answers.
+    let tries = if cfg.model == "breeze" { 1200 } else { 50 };
+    for _ in 0..tries {
         if daemon::send(&Msg::Status)?.is_some() {
             println!("daemon running");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    bail!("daemon did not answer within 5s; see {}", log.display())
+    bail!(
+        "daemon did not answer within {}s; see {}",
+        tries / 10,
+        log.display()
+    )
 }
 
 fn launchd_uninstall() -> Result<()> {

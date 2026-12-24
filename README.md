@@ -73,8 +73,11 @@ vox status
 | `piper-lessac` | 20 MB | one voice, fastest |
 | `piper-ryan` | 33 MB | one male voice |
 | `supertonic` | 123 MB | 44.1 kHz, 10 numbered voices, English only in vox |
+| `breeze` | 7630 MB | [Breeze TTS 2](https://huggingface.co/BreezeBlue/Breeze-TTS-2) MLX, voices `woman`, `man`; research and non-commercial use only |
 
-Every download is checked against a SHA-256 pinned in `src/catalog.rs` or `src/phonon.rs`, and a model counts as installed only after it is fully unpacked. A voice can be a name or its number from `vox voices`. `vox install <id>` also makes that model the default when the current default is not installed.
+Every download is checked against a SHA-256 pinned in `src/catalog.rs`, `src/phonon.rs` or `src/breeze.rs`, and a model counts as installed only after it is fully unpacked. A voice can be a name or its number from `vox voices`. `vox install <id>` also makes that model the default when the current default is not installed.
+
+`breeze` needs Apple Silicon, [`uv`](https://docs.astral.sh/uv/) (`brew install uv`) and about 10 GB of memory. It runs `mlx-audio` in a Python worker, ignores `--speed`, and generates at about real time, so long text can have gaps. Each voice is designed once, then cloned from that clip.
 
 Phonon runs through the [`ptts`](https://crates.io/crates/ptts) crate (q8 weights on the CPU), not sherpa-onnx. `vox install phonon` downloads pinned files from Hugging Face. Its speed setting is the model's `duration_delta`, which changes the rate less than other models: `-s 1.5` made one sentence about 10% shorter.
 

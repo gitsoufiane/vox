@@ -113,6 +113,11 @@ pub fn install(m: &Model) -> Result<PathBuf> {
         crate::phonon::download(&staging.join(m.archive))?;
         return finish_install(m.archive, &staging, &dest);
     }
+    if m.family == crate::catalog::Family::Breeze {
+        eprintln!("downloading {} (~{} MB) from Hugging Face", m.id, m.size_mb);
+        crate::breeze::download(&staging.join(m.archive))?;
+        return finish_install(m.archive, &staging, &dest);
+    }
     eprintln!("downloading {} (~{} MB) from {}", m.id, m.size_mb, m.url());
     // Check the archive before unpacking it: the release assets can be replaced upstream.
     let archive = staging.join("archive.tar.bz2");

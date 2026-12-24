@@ -16,6 +16,8 @@ pub enum Family {
     Supertonic,
     /// Gradium Phonon through the `ptts` crate, files from Hugging Face (see `phonon.rs`).
     Phonon,
+    /// Breeze TTS 2 through `mlx-audio` in a Python worker (see `breeze.rs`).
+    Breeze,
 }
 
 pub struct Model {
@@ -26,8 +28,8 @@ pub struct Model {
     pub about: &'static str,
     /// Voice names in speaker-id order. Empty when the model has one voice.
     pub voices: &'static [&'static str],
-    /// SHA-256 of the release archive (GitHub asset digest). Empty for Phonon, which
-    /// checks each file in `phonon.rs`; the `tts-models` release assets can be replaced.
+    /// SHA-256 of the release archive (GitHub asset digest). Empty for Phonon and Breeze, which
+    /// check each file in their own module; the `tts-models` release assets can be replaced.
     pub sha256: &'static str,
 }
 
@@ -58,6 +60,7 @@ impl Model {
         match self.family {
             Family::Kokoro => "af_heart",
             Family::Phonon => "default",
+            Family::Breeze => "woman",
             _ => self.voices.first().copied().unwrap_or("0"),
         }
     }
@@ -85,7 +88,10 @@ impl Model {
 
     /// Kokoro, Kitten and Piper read phonemes; Supertonic reads raw text.
     pub fn needs_phonemes(&self) -> bool {
-        !matches!(self.family, Family::Supertonic | Family::Phonon)
+        !matches!(
+            self.family,
+            Family::Supertonic | Family::Phonon | Family::Breeze
+        )
     }
 
     pub fn engine_config(&self, dir: &Path, threads: i32) -> OfflineTtsModelConfig {
@@ -142,6 +148,7 @@ impl Model {
                 }
             }
             Family::Phonon => unreachable!("Phonon models load through phonon.rs"),
+            Family::Breeze => unreachable!("Breeze models load through breeze.rs"),
         }
         m
     }
@@ -290,6 +297,15 @@ pub const MODELS: &[Model] = &[
         voices: crate::phonon::VOICE_NAMES,
         sha256: "",
     },
+    Model {
+        id: "breeze",
+        archive: "breeze-tts-2-mlx",
+        family: Family::Breeze,
+        size_mb: 7630,
+        about: "Breeze TTS 2 (MLX), slow, needs uv and 10 GB RAM, non-commercial",
+        voices: crate::breeze::VOICE_NAMES,
+        sha256: "",
+    },
 ];
 
 pub fn find(id: &str) -> Option<&'static Model> {
@@ -347,7 +363,10 @@ mod tests {
 
     #[test]
     fn every_archive_model_has_a_sha256() {
-        for m in MODELS.iter().filter(|m| m.family != Family::Phonon) {
+        for m in MODELS
+            .iter()
+            .filter(|m| !matches!(m.family, Family::Phonon | Family::Breeze))
+        {
             assert_eq!(m.sha256.len(), 64, "{}", m.id);
             assert!(m.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "{}", m.id);
         }

@@ -15,6 +15,7 @@ pub struct Engine {
 enum Backend {
     Sherpa { tts: OfflineTts, lang: String },
     Phonon(crate::phonon::Phonon),
+    Breeze(crate::breeze::Breeze),
 }
 
 pub struct Request<'a> {
@@ -41,6 +42,14 @@ impl Engine {
                 backend: Backend::Phonon(p),
             });
         }
+        if model.family == Family::Breeze {
+            let b = crate::breeze::Breeze::load(&dir)
+                .with_context(|| format!("Breeze could not load {}", dir.display()))?;
+            return Ok(Self {
+                model,
+                backend: Backend::Breeze(b),
+            });
+        }
         let cfg = OfflineTtsConfig {
             model: model.engine_config(&dir, threads),
             ..Default::default()
@@ -61,6 +70,7 @@ impl Engine {
         match &self.backend {
             Backend::Sherpa { tts, .. } => tts.sample_rate() as u32,
             Backend::Phonon(p) => p.sample_rate(),
+            Backend::Breeze(_) => crate::breeze::SAMPLE_RATE,
         }
     }
 
@@ -97,6 +107,21 @@ impl Engine {
                         return Ok(());
                     }
                     p.synth(&sentence, voice, cancel, epoch, &mut sink)?;
+                }
+                return Ok(());
+            }
+            Backend::Breeze(b) => {
+                // shortcut: mlx-audio's Breeze has no speed control, so `speed` is unused;
+                // add time stretching if a user needs it.
+                if req.speed != 1.0 {
+                    eprintln!("vox: breeze ignores speed {}", req.speed);
+                }
+                let voice = model.voice_index(req.voice.unwrap_or(model.default_voice()))?;
+                for sentence in split_sentences(req.text) {
+                    if cancel.load(Ordering::SeqCst) != epoch {
+                        return Ok(());
+                    }
+                    b.synth(&sentence, voice, cancel, epoch, &mut sink)?;
                 }
                 return Ok(());
             }
