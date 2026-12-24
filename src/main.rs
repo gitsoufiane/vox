@@ -124,6 +124,20 @@ enum SkillCmd {
     Show,
 }
 
+/// Text may start with a dash ("- item", "-5"), but a mistyped flag must not be read aloud.
+/// Returns that flag; after `--` everything is text.
+fn mistyped_flag<'a>(raw: &[String], text: &'a [String]) -> Option<&'a String> {
+    if raw.iter().any(|a| a == "--") {
+        return None;
+    }
+    text.iter().find(|w| {
+        w.strip_prefix('-').is_some_and(|rest| {
+            rest.starts_with(|c: char| c == '-' || c.is_alphabetic())
+                && !w.contains(char::is_whitespace)
+        })
+    })
+}
+
 const SKILL_MD: &str = include_str!("../skills/vox/SKILL.md");
 
 #[derive(Subcommand)]
@@ -158,6 +172,12 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             if let Some(s) = speed {
                 Config::check_speed(s)?;
+            }
+            let raw: Vec<String> = std::env::args_os()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if let Some(flag) = mistyped_flag(&raw, &text) {
+                bail!("unknown option '{flag}'; put `--` before text that starts with a dash");
             }
             let text = gather_text(text, selection)?;
             if text.trim().is_empty() {
@@ -691,6 +711,19 @@ mod tests {
         assert!(p.contains("<string>/a&amp;b/vox</string>"));
         assert!(p.contains("<string>/l&lt;og&gt;</string>"));
         assert!(p.contains("<key>SuccessfulExit</key><false/>"));
+    }
+
+    #[test]
+    fn mistyped_flags_are_errors_and_dash_text_is_not() {
+        let rejected = |args: &[&str]| {
+            let raw: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            mistyped_flag(&raw, &raw).is_some()
+        };
+        assert!(rejected(&["--sped", "2", "hi"]));
+        assert!(rejected(&["hi", "-x"]));
+        assert!(!rejected(&["- first item"]));
+        assert!(!rejected(&["-5", "degrees"]));
+        assert!(!rejected(&["--", "--verbose"]));
     }
 
     #[test]
