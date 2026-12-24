@@ -28,8 +28,10 @@ From a checkout: `cargo install --path . --locked`.
 
 ```bash
 brew update
-brew upgrade vox
+brew upgrade gitsoufiane/vox/vox
 ```
+
+Use the full name: plain `brew upgrade vox` picks an unrelated music player cask. `brew upgrade` with no name upgrades vox too.
 
 From 0.5.0 on, the daemon restarts itself when idle after an upgrade. From an older version, run `vox daemon install` once. If the selection hotkey stops working after an upgrade, turn `vox` off and on again in System Settings > Privacy & Security > Accessibility: macOS ties that permission to the exact binary.
 
