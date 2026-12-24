@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::Speaker;
+use crate::audio::Output;
 use crate::catalog;
 use crate::engine::{Engine, Request};
 use crate::store::{self, Config};
@@ -78,11 +78,21 @@ pub fn serve() -> Result<()> {
     let (tx, rx) = mpsc::channel::<Job>();
     let shared = Arc::new(Shared {
         cancel: Arc::new(AtomicU64::new(0)),
-        speaker: Speaker::open()?,
+        speaker: Output::default(),
         current: Mutex::new(engine.model.id.to_string()),
         tx,
         hotkeys: Mutex::new(String::new()),
     });
+
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                shared.speaker.release_if_idle();
+            }
+        });
+    }
 
     {
         let shared = shared.clone();
@@ -111,7 +121,7 @@ pub fn serve() -> Result<()> {
 
 pub struct Shared {
     cancel: Arc<AtomicU64>,
-    speaker: Speaker,
+    speaker: Output,
     current: Mutex<String>,
     tx: Sender<Job>,
     pub hotkeys: Mutex<String>,
@@ -268,6 +278,7 @@ fn run_job(engine: &mut Engine, cfg: &Config, job: &Job, shared: &Shared) -> Res
     let speed = Config::check_speed(job.speed.unwrap_or(cfg.speed))?;
     let sr = engine.sample_rate();
     let mut first = true;
+    let mut device_error = None;
     engine.synth(
         &Request {
             text: &job.text,
@@ -277,7 +288,17 @@ fn run_job(engine: &mut Engine, cfg: &Config, job: &Job, shared: &Shared) -> Res
         cancel,
         job.epoch,
         |samples| {
-            shared.speaker.push(samples, sr);
+            if let Err(e) = shared.speaker.push(samples, sr) {
+                device_error = Some(e);
+                // Nothing can play it, so stop generating.
+                let _ = cancel.compare_exchange(
+                    job.epoch,
+                    job.epoch + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                return;
+            }
             // A stop between synth's cancel check and this push would leave old audio queued.
             if cancel.load(Ordering::SeqCst) != job.epoch {
                 shared.speaker.stop();
@@ -288,7 +309,8 @@ fn run_job(engine: &mut Engine, cfg: &Config, job: &Job, shared: &Shared) -> Res
                 let _ = job.done.send(Ok(()));
             }
         },
-    )
+    )?;
+    device_error.map_or(Ok(()), Err)
 }
 
 /// Send one request to a running daemon. Returns None when no daemon answers.
