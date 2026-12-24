@@ -283,21 +283,41 @@ fn urls(s: &str) -> String {
 }
 
 /// Bytes of `s` that belong to the address. Prose ends it: an em dash, CJK punctuation, or CJK
-/// text after a Latin letter or right after the host's "/". A path such as "/wiki/東京" stays.
+/// text after a Latin letter or right after the host's "/". A path such as "/wiki/東京" stays,
+/// and so does text followed by URL syntax or a query, so a token in it is never read out.
 // shortcut: "/wiki/A股" is cut before "股"; telling it from prose needs a dictionary.
 fn address_len(s: &str) -> usize {
+    let ends = |c: char| {
+        c.is_whitespace()
+            || "<>\"".contains(c)
+            || c == '—'
+            || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFF65)
+    };
     let mut previous = '/';
     let mut slashes = 0;
+    // Where the last "?...=" of this word starts, found once so the scan stays linear.
+    let mut query = None;
     for (i, c) in s.char_indices() {
-        let punctuation = c == '—' || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFF65);
-        let cjk_text = is_cjk(c)
+        if ends(c) {
+            return i;
+        }
+        let may_be_prose = is_cjk(c)
             && (previous.is_ascii_alphanumeric() || (previous == '/' && slashes == 1))
-            // CJK followed by URL syntax is still the address: "?q=abc东京&token=x".
             && !s[i..]
                 .trim_start_matches(is_cjk)
                 .starts_with(['&', '=', '?', '#', '%', '/']);
-        if c.is_whitespace() || "<>\"".contains(c) || punctuation || cjk_text {
-            return i;
+        if may_be_prose {
+            let last = *query.get_or_insert_with(|| {
+                // This word only, ending at the next address so glued links are scanned once.
+                let end = s
+                    .char_indices()
+                    .find(|&(i, c)| ends(c) || s[i..].starts_with("://"));
+                let word = &s[..end.map_or(s.len(), |(i, _)| i)];
+                word.rfind('=').filter(|&eq| word[..eq].contains('?'))
+            });
+            if last.is_none_or(|eq| eq < i) {
+                return i;
+            }
         }
         slashes += usize::from(c == '/');
         previous = c;
@@ -466,19 +486,27 @@ fn unpair(chars: &[char], mark: &[char]) -> Vec<char> {
         c.is_none_or(|c| c.is_whitespace() || extra.contains(c) || (n > 1 && is_cjk(c)))
     };
     let opens = |i: usize| {
-        edge(i.checked_sub(1).and_then(at), "([{\"'“‘—-:")
-            && at(i + n).is_some_and(|c| !c.is_whitespace() && !").,/".contains(c))
+        // A single "*" before "." or "/" is a glob; "**.env**" is bold.
+        let before = i.checked_sub(1).and_then(at);
+        let path = n == 1 && before.is_some_and(|c| "/=".contains(c));
+        !path
+            && edge(before, "([{\"'“‘—–-:/=→（「『")
+            && at(i + n).is_some_and(|c| !c.is_whitespace() && !(n == 1 && ").,/".contains(c)))
     };
     let closes = |i: usize| {
         let Some(before) = i.checked_sub(1).and_then(at) else {
             return false;
         };
-        if before.is_whitespace() || "(/".contains(before) {
+        if before.is_whitespace() || (n == 1 && "(/".contains(before)) {
             return false;
         }
         // "**API**s" and "**Note:**see" close too.
         let plural = at(i + n) == Some('s') && !at(i + n + 1).is_some_and(char::is_alphanumeric);
-        edge(at(i + n), ".,;:!?)]}\"'”’…—-") || plural || (n > 1 && ":.!?".contains(before))
+        let path = n == 1 && at(i + n).is_some_and(|c| "/=".contains(c));
+        !path
+            && (edge(at(i + n), ".,;:!?)]}\"'”’…—–-/=→+%，。！？：；、）」』")
+                || plural
+                || (n > 1 && ":.!?".contains(before)))
     };
     let mut drop = vec![false; chars.len()];
     let mut opened = None;
@@ -487,17 +515,31 @@ fn unpair(chars: &[char], mark: &[char]) -> Vec<char> {
         // A mark inside a longer run ("2**10" for "*") is not this mark.
         let longer = i.checked_sub(1).is_some_and(|p| chars[p] == mark[0])
             || chars.get(i + n) == Some(&mark[0]);
-        if chars[i..i + n] != *mark || longer {
+        // "a/**/b" and "**/*.js" are path patterns.
+        let slash = |p: Option<usize>| p.and_then(at) == Some('/');
+        let starts_word = !i
+            .checked_sub(1)
+            .and_then(at)
+            .is_some_and(char::is_alphanumeric);
+        let glob = slash(Some(i + n))
+            && (slash(i.checked_sub(1)) || (starts_word && at(i + n + 1) == Some('*')));
+        if chars[i..i + n] != *mark || longer || glob {
             i += 1;
             continue;
         }
         match opened {
-            Some(start) if closes(i) => {
+            // "**/dist and build/**" are two patterns, not one bold run.
+            Some(start)
+                if closes(i)
+                    && !(at(start + n) == Some('/')
+                        && i.checked_sub(1).and_then(at) == Some('/')) =>
+            {
                 drop[start..start + n].fill(true);
                 drop[i..i + n].fill(true);
                 opened = None;
             }
             _ if opens(i) => opened = Some(i),
+            _ if n == 1 => opened = None,
             _ => {}
         }
         i += n;
@@ -575,6 +617,15 @@ mod tests {
             "rm build/*.o src/*.c *.tmp",
             "SELECT count(*), sum(*)",
             "cp a/**/*.js b/**/*.ts",
+            "ls src/**/test_*.py",
+            "cp target/*apple*/release/vox /usr/local/bin/",
+            "rm -rf ~/Library/Caches/*vox*/",
+            "ls **/*test*/**",
+            "--include=**/*.js --exclude=**/dist/**",
+            "[\"**/*.ts\",\"!**/node_modules/**\"]",
+            "export A=*foo B=bar*",
+            "match **/*.ts and dist/**",
+            "ignore **/node_modules and build/**",
             "2**10 is 1024 and 3**2 is 9.",
             "Pass **args and **kwargs here.",
             "I like C# and F#.",
@@ -639,6 +690,41 @@ mod tests {
     }
 
     #[test]
+    fn prose_after_a_link_is_kept() {
+        for tail in [
+            "进行登录或访问",
+            "了解CI/CD流程和更多内容。",
+            "下载支持C#和F#开发",
+            "支持macOS/Linux和TCP/IP",
+            "查看a=b的说明?",
+            "を開くと100%完了です",
+        ] {
+            let spoken = clean(&format!("打开https://a.com{tail}"));
+            assert_eq!(spoken, format!("打开a.com{tail}"));
+        }
+        assert_eq!(
+            clean("打开https://a.com进行登录或访问https://b.com即可。"),
+            "打开a.com进行登录或访问b.com即可。"
+        );
+    }
+
+    #[test]
+    fn bold_next_to_punctuation() {
+        for (text, spoken) in [
+            ("**.env** and **.NET**", ".env and .NET"),
+            ("run **/compact** now", "run /compact now"),
+            ("**Read**/**Write** access", "Read/Write access"),
+            ("Choose *A*/*B* testing.", "Choose *A*/*B* testing."),
+            ("**Before**–**After**", "Before–After"),
+            ("**Key**=value, **$5**/month", "Key=value, $5/month"),
+            ("**Version 2.0**+", "Version 2.0+"),
+            ("这是 *重要*，请注意。", "这是 重要，请注意。"),
+        ] {
+            assert_eq!(clean(text), spoken);
+        }
+    }
+
+    #[test]
     fn reads_only_the_host_of_an_address() {
         for (text, spoken) in [
             (
@@ -681,6 +767,10 @@ mod tests {
                 "打开 github.com进行登录",
             ),
             ("https://a.com/?q=abc东京&token=X", "a.com"),
+            ("https://a.com/报告.pdf?sig=S", "a.com"),
+            ("https://a.com/东京2024?token=S", "a.com"),
+            ("https://a.com/报告-2024/x?sig=S", "a.com"),
+            ("https://a.com/v2合同.pdf?Expires=1&Signature=S", "a.com"),
         ] {
             assert_eq!(clean(text), spoken);
         }
@@ -741,6 +831,7 @@ mod tests {
         let start = std::time::Instant::now();
         for unit in [
             "[a](",
+            "https://a.com/东a",
             "*a* ",
             "http://a ",
             "a://",
