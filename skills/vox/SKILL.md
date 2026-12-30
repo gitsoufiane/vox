@@ -34,6 +34,7 @@ vox install kokoro                  # download from the k2-fsa sherpa-onnx relea
 vox try supertonic                  # download if needed, speak a test line, print timing
 vox use kokoro -v af_bella -s 1.1   # set default model, voice, speed (daemon picks it up)
 vox use                             # in a terminal: pick the model and voice from a list
+vox ui                              # open the macOS Setup window to pick model and preview voices
 vox voices [model]                  # voice names and ids
 vox remove supertonic
 vox status                          # config, daemon state, paths
@@ -46,9 +47,9 @@ Catalog ids: `phonon` (default; Gradium Phonon 31M, English, fastest, voices `de
 - Any app: select text, press Ctrl+Option+S; Ctrl+Option+X stops. The vox daemon registers these keys itself (no skhd). Copying the selection needs Accessibility access for the `vox` binary (`which vox`, for Homebrew `$(brew --prefix)/bin/vox`).
 - `vox hotkeys` shows the keys and opens the Accessibility pane. `vox hotkeys --speak ctrl+alt+r --stop ""` changes them (`""` turns one off); then run `vox daemon install` to restart the daemon.
 
-## Menu bar
+## Menu bar and Setup UI
 
-The daemon shows a menu bar icon: a waveform when idle, a speaker while talking, with Stop Speaking and Quit vox.
+The daemon shows a menu bar icon: a waveform when idle, a speaker while talking, with Setup…, Stop Speaking, and Quit vox. Setup… (or `vox ui` / `vox setup`) opens a native macOS window to choose or install a model, preview voices immediately when selected, adjust speed, and check Accessibility and daemon status.
 
 ## Daemon
 

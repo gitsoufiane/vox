@@ -1,6 +1,6 @@
-//! The menu bar icon: shows when vox is talking, and offers Stop and Quit.
+//! The menu bar icon: shows when vox is talking, opens Setup, and offers Stop and Quit.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use objc2::rc::Retained;
@@ -10,6 +10,7 @@ use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
 use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
 
 use crate::daemon::Shared;
+use crate::ui::SetupWindow;
 
 /// How often the icon follows the speech state.
 const POLL_SECONDS: f64 = 0.15;
@@ -20,6 +21,7 @@ struct State {
     status: Retained<NSMenuItem>,
     stop: Retained<NSMenuItem>,
     shown: Cell<Option<bool>>,
+    setup: RefCell<Option<SetupWindow>>,
 }
 
 define_class!(
@@ -32,7 +34,18 @@ define_class!(
     impl Target {
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: &NSTimer) {
+            if self.ivars().shared.take_ui_request() {
+                self.open_setup_window();
+            }
+            if let Some(setup) = self.ivars().setup.borrow().as_ref() {
+                setup.poll();
+            }
             self.refresh();
+        }
+
+        #[unsafe(method(openSetup:))]
+        fn open_setup(&self, _sender: Option<&AnyObject>) {
+            self.open_setup_window();
         }
 
         #[unsafe(method(stopSpeaking:))]
@@ -50,6 +63,13 @@ define_class!(
 );
 
 impl Target {
+    fn open_setup_window(&self) {
+        let state = self.ivars();
+        let mut slot = state.setup.borrow_mut();
+        let setup =
+            slot.get_or_insert_with(|| SetupWindow::new(self.mtm(), state.shared.clone(), true));
+        setup.show();
+    }
     fn refresh(&self) {
         let state = self.ivars();
         let talking = state.shared.is_talking();
@@ -105,9 +125,17 @@ pub fn install(mtm: MainThreadMarker, shared: Arc<Shared>) -> MenuBar {
     menu.setAutoenablesItems(false);
     let status = menu_item(mtm, "vox", None);
     status.setEnabled(false);
+    let setup = menu_item(mtm, "Setup…", Some(sel!(openSetup:)));
     let stop = menu_item(mtm, "Stop Speaking", Some(sel!(stopSpeaking:)));
     let quit = menu_item(mtm, "Quit vox", Some(sel!(quit:)));
-    for entry in [&status, &NSMenuItem::separatorItem(mtm), &stop, &quit] {
+    for entry in [
+        &status,
+        &NSMenuItem::separatorItem(mtm),
+        &setup,
+        &stop,
+        &NSMenuItem::separatorItem(mtm),
+        &quit,
+    ] {
         menu.addItem(entry);
     }
     item.setMenu(Some(&menu));
@@ -118,11 +146,13 @@ pub fn install(mtm: MainThreadMarker, shared: Arc<Shared>) -> MenuBar {
         status,
         stop: stop.clone(),
         shown: Cell::new(None),
+        setup: RefCell::new(None),
     });
     // SAFETY: plain NSObject initialiser.
     let target: Retained<Target> = unsafe { msg_send![super(target), init] };
-    // SAFETY: `target` implements both actions and outlives the menu (held by `MenuBar`).
+    // SAFETY: `target` implements all actions and outlives the menu (held by `MenuBar`).
     unsafe {
+        setup.setTarget(Some(&target));
         stop.setTarget(Some(&target));
         quit.setTarget(Some(&target));
     }

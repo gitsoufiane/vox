@@ -10,6 +10,7 @@ mod phonon;
 mod pick;
 mod store;
 mod text;
+mod ui;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
@@ -104,6 +105,9 @@ enum Cmd {
         #[arg(long)]
         stop: Option<String>,
     },
+    /// Open the Setup window to pick a model, preview voices, and check status.
+    #[command(visible_alias = "setup")]
+    Ui,
     /// Install the vox skill for the Pi coding agent.
     Skill {
         #[command(subcommand)]
@@ -484,6 +488,13 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Ui => match daemon::send(&Msg::Ui)? {
+            Some(r) if r.ok => Ok(()),
+            // An older running daemon does not know `ui`; fall back to a local window.
+            Some(r) if r.msg.contains("unknown variant") => ui::run_standalone(),
+            Some(r) => bail!("{}", r.msg),
+            None => ui::run_standalone(),
+        },
         Cmd::Skill { action } => match action {
             SkillCmd::Show => {
                 print!("{SKILL_MD}");

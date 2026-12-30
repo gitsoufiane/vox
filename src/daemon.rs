@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +30,7 @@ pub enum Msg {
     Stop,
     Status,
     Shutdown,
+    Ui,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -84,6 +85,8 @@ pub fn serve() -> Result<()> {
         tx,
         hotkeys: Mutex::new(String::new()),
         working: AtomicU64::new(0),
+        open_ui: AtomicBool::new(false),
+        last_error: Mutex::new(None),
     });
 
     {
@@ -111,7 +114,7 @@ pub fn serve() -> Result<()> {
     {
         let shared = shared.clone();
         let cfg = cfg.clone();
-        std::thread::spawn(move || worker(engine, cfg, rx, &shared));
+        std::thread::spawn(move || worker(Some(engine), cfg, rx, &shared));
     }
 
     {
@@ -133,6 +136,35 @@ pub fn serve() -> Result<()> {
     crate::hotkeys::run_main_loop(&cfg, shared)
 }
 
+/// Start an in-process speech worker for standalone `vox ui` when no daemon is running.
+pub fn start_local(cfg: Config) -> Arc<Shared> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let shared = Arc::new(Shared {
+        cancel: Arc::new(AtomicU64::new(0)),
+        speaker: Output::default(),
+        current: Mutex::new(String::new()),
+        tx,
+        hotkeys: Mutex::new(String::new()),
+        working: AtomicU64::new(0),
+        open_ui: AtomicBool::new(false),
+        last_error: Mutex::new(None),
+    });
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                shared.speaker.release_if_idle();
+            }
+        });
+    }
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || worker(None, cfg, rx, &shared));
+    }
+    shared
+}
+
 pub struct Shared {
     cancel: Arc<AtomicU64>,
     speaker: Output,
@@ -141,6 +173,8 @@ pub struct Shared {
     pub hotkeys: Mutex<String>,
     /// Epoch of the job the worker is on; 0 when it has none.
     working: AtomicU64,
+    open_ui: AtomicBool,
+    last_error: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -191,7 +225,33 @@ impl Shared {
 
     /// Speak with the default model and voice; errors are logged by the worker.
     pub fn say(&self, text: String) -> Result<()> {
-        self.start(text, None, None, None).map(|_| ())
+        self.say_with(text, None, None, None)
+    }
+
+    /// Speak with explicit overrides (used by the setup UI to demo a voice).
+    pub fn say_with(
+        &self,
+        text: String,
+        voice: Option<String>,
+        speed: Option<f32>,
+        model: Option<String>,
+    ) -> Result<()> {
+        if let Ok(mut e) = self.last_error.lock() {
+            *e = None;
+        }
+        self.start(text, voice, speed, model).map(|_| ())
+    }
+
+    pub fn request_ui(&self) {
+        self.open_ui.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_ui_request(&self) -> bool {
+        self.open_ui.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|mut e| e.take())
     }
 }
 
@@ -246,6 +306,13 @@ fn handle(conn: UnixStream, shared: &Shared) -> Result<()> {
             )?;
             shared.quit();
         }
+        Ok(Msg::Ui) => {
+            shared.request_ui();
+            Reply {
+                ok: true,
+                msg: "opening".into(),
+            }
+        }
         Ok(Msg::Say {
             text,
             voice,
@@ -292,7 +359,7 @@ fn write_reply(mut conn: &UnixStream, r: &Reply) -> Result<()> {
     Ok(())
 }
 
-fn worker(mut engine: Engine, cfg: Config, rx: mpsc::Receiver<Job>, shared: &Shared) {
+fn worker(mut engine: Option<Engine>, cfg: Config, rx: mpsc::Receiver<Job>, shared: &Shared) {
     for job in rx {
         let cfg = match Config::load() {
             Ok(c) => c,
@@ -304,27 +371,42 @@ fn worker(mut engine: Engine, cfg: Config, rx: mpsc::Receiver<Job>, shared: &Sha
         shared.working.store(job.epoch, Ordering::SeqCst);
         let result = run_job(&mut engine, &cfg, &job, shared);
         shared.working.store(0, Ordering::SeqCst);
-        if let Err(e) = &result {
-            eprintln!("vox daemon: {e:#}");
+        match &result {
+            Ok(()) => {
+                if let Ok(mut last) = shared.last_error.lock() {
+                    *last = None;
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                eprintln!("vox daemon: {msg}");
+                if let Ok(mut last) = shared.last_error.lock() {
+                    *last = Some(msg);
+                }
+            }
         }
         // The client may have gone away; nothing to report to then.
         let _ = job.done.send(result.map_err(|e| format!("{e:#}")));
     }
 }
 
-fn run_job(engine: &mut Engine, cfg: &Config, job: &Job, shared: &Shared) -> Result<()> {
+fn run_job(engine: &mut Option<Engine>, cfg: &Config, job: &Job, shared: &Shared) -> Result<()> {
     let cancel = &shared.cancel;
     if cancel.load(Ordering::SeqCst) != job.epoch {
         return Ok(());
     }
     let wanted = job.model.as_deref().unwrap_or(&cfg.model);
-    if wanted != engine.model.id {
-        let m = catalog::find(wanted).with_context(|| format!("unknown model '{wanted}'"))?;
-        *engine = Engine::load(m, cfg.threads)?;
-        if let Ok(mut c) = shared.current.lock() {
-            *c = m.id.to_string();
+    let engine = match engine {
+        Some(e) if e.model.id == wanted => e,
+        slot => {
+            let m = catalog::find(wanted).with_context(|| format!("unknown model '{wanted}'"))?;
+            let loaded = Engine::load(m, cfg.threads)?;
+            if let Ok(mut c) = shared.current.lock() {
+                *c = m.id.to_string();
+            }
+            slot.insert(loaded)
         }
-    }
+    };
     let voice = job.voice.as_deref().or(if wanted == cfg.model {
         cfg.voice.as_deref()
     } else {
@@ -434,6 +516,11 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Msg>(r#"{"cmd":"stop"}"#).unwrap(),
             Msg::Stop
+        );
+        assert_eq!(serde_json::to_string(&Msg::Ui).unwrap(), r#"{"cmd":"ui"}"#);
+        assert_eq!(
+            serde_json::from_str::<Msg>(r#"{"cmd":"ui"}"#).unwrap(),
+            Msg::Ui
         );
     }
 }

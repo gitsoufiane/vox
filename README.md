@@ -64,6 +64,7 @@ vox models                      # catalog and state
 vox try supertonic              # download, speak a test line, print timing
 vox use                         # pick the model and voice from a list
 vox use kokoro -v af_bella -s 1.1
+vox ui                          # open the macOS Setup window (alias: vox setup)
 vox install                     # pick a model to download
 vox remove                      # pick an installed model to delete
 vox voices
@@ -119,7 +120,9 @@ vox is free software under the [GNU General Public License v3.0 or later](LICENS
 
 ## Menu bar
 
-While the daemon runs, vox shows a waveform icon in the menu bar. It turns into a speaker while vox is talking. The menu has Stop Speaking and Quit vox; after Quit the daemon stays off until the next login or `vox daemon install`.
+While the daemon runs, vox shows a waveform icon in the menu bar. It turns into a speaker while vox is talking. The menu has Setup…, Stop Speaking, and Quit vox; after Quit the daemon stays off until the next login or `vox daemon install`.
+
+Setup… (also opened with `vox ui` or `vox setup`) opens a native macOS window where you can pick or install a model, filter and select a voice to hear an immediate demo, adjust speed, and check daemon, hotkey, and Accessibility status.
 
 ## Global hotkeys
 
