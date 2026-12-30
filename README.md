@@ -120,9 +120,9 @@ vox is free software under the [GNU General Public License v3.0 or later](LICENS
 
 ## Menu bar
 
-While the daemon runs, vox shows a waveform icon in the menu bar. It turns into a speaker while vox is talking. The menu has Setup…, Stop Speaking, and Quit vox; after Quit the daemon stays off until the next login or `vox daemon install`.
+While the daemon runs, vox shows a waveform icon in the menu bar. It turns into a speaker while vox is talking. Clicking it opens a minimal native popover where you can switch or install a model, filter and select a voice to hear an immediate demo, play or stop speech, open Setup…, or Quit (after Quit the daemon stays off until the next login or `vox daemon install`).
 
-Setup… (also opened with `vox ui` or `vox setup`) opens a native macOS window where you can pick or install a model, filter and select a voice to hear an immediate demo, adjust speed, and check daemon, hotkey, and Accessibility status.
+Setup… (also opened with `vox ui` or `vox setup`) opens the full native macOS window with speed control and daemon, hotkey, and Accessibility status.
 
 ## Global hotkeys
 

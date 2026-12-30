@@ -49,7 +49,7 @@ Catalog ids: `phonon` (default; Gradium Phonon 31M, English, fastest, voices `de
 
 ## Menu bar and Setup UI
 
-The daemon shows a menu bar icon: a waveform when idle, a speaker while talking, with Setup…, Stop Speaking, and Quit vox. Setup… (or `vox ui` / `vox setup`) opens a native macOS window to choose or install a model, preview voices immediately when selected, adjust speed, and check Accessibility and daemon status.
+The daemon shows a menu bar icon: a waveform when idle, a speaker while talking. Clicking it opens a minimal native popover to pick or install a model, filter and preview voices immediately on selection, play or stop speech, open Setup…, or Quit. Setup… (or `vox ui` / `vox setup`) opens the full Setup window with speed control and Accessibility and daemon status.
 
 ## Daemon
 

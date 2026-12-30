@@ -1,6 +1,6 @@
 [package]
 name = "vox"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "Fast local text-to-speech CLI and daemon for macOS (sherpa-onnx)"
 license = "GPL-3.0-or-later"
@@ -15,7 +15,7 @@ global-hotkey = "0.11.0"
 hound = "3.5.1"
 libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSPopUpButton", "NSProgressIndicator", "NSResponder", "NSRunningApplication", "NSScrollView", "NSSearchField", "NSSlider", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTableCellView", "NSTableColumn", "NSTableHeaderView", "NSTableView", "NSText", "NSTextField", "NSUserInterfaceItemIdentification", "NSView", "NSWindow", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSPopUpButton", "NSPopover", "NSProgressIndicator", "NSResponder", "NSRunningApplication", "NSScrollView", "NSScroller", "NSSearchField", "NSSegmentedControl", "NSSlider", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTableCellView", "NSTableColumn", "NSTableHeaderView", "NSTableView", "NSText", "NSTextField", "NSUserInterfaceItemIdentification", "NSView", "NSViewController", "NSWindow", "objc2-core-foundation"] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXUIElement"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSGeometry", "NSIndexSet", "NSNotification", "NSObjCRuntime", "NSObject", "NSRunLoop", "NSString", "NSTimer", "objc2-core-foundation"] }

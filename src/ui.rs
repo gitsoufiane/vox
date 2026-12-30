@@ -12,16 +12,19 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor,
-    NSControlSize, NSControlTextEditingDelegate, NSFont, NSFontWeightMedium, NSMenu, NSMenuItem,
-    NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSRunningApplication,
-    NSScrollView, NSSearchField, NSSlider, NSTableCellView, NSTableColumn, NSTableView,
-    NSTableViewDataSource, NSTableViewDelegate, NSTextAlignment, NSTextField,
-    NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton,
+    NSCellImagePosition, NSColor, NSControlSize, NSControlTextEditingDelegate, NSFont,
+    NSFontWeightMedium, NSImage, NSMenu, NSMenuItem, NSPopUpButton, NSPopover, NSPopoverBehavior,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSRunningApplication, NSScrollView,
+    NSScrollerStyle, NSSearchField, NSSegmentDistribution, NSSegmentStyle, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSSlider, NSTableCellView, NSTableColumn, NSTableView,
+    NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextAlignment, NSTextField,
+    NSUserInterfaceItemIdentification, NSView, NSViewController, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop,
-    NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge,
+    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 
 use crate::catalog::{Family, MODELS, Model};
@@ -111,6 +114,18 @@ pub fn model_menu_label(m: &Model, installed: bool) -> String {
         "Not installed"
     };
     format!("{} — {} MB ({state})", m.id, m.size_mb)
+}
+
+pub fn model_short_label(m: &Model) -> String {
+    let mut chars = m.id.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+pub fn popover_header_summary(model: &Model, voice: &str) -> String {
+    format!("{} · {voice}", model_short_label(model))
 }
 
 pub fn filter_voices(model: &Model, voices: &[String], query: &str) -> Vec<String> {
@@ -1226,6 +1241,763 @@ fn install_standard_menu(mtm: MainThreadMarker, allow_quit: bool) {
     app.setMainMenu(Some(&main_menu));
 }
 
+const POP_W: f64 = 304.0;
+const POP_H: f64 = 392.0;
+const POP_PAD: f64 = 14.0;
+const POP_INNER_W: f64 = POP_W - POP_PAD * 2.0;
+
+fn pop_rect(x: f64, top: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, POP_H - top - h), NSSize::new(w, h))
+}
+
+struct PopoverState {
+    shared: Arc<Shared>,
+    popover: Retained<NSPopover>,
+    status_label: Retained<NSTextField>,
+    play_stop_btn: Retained<NSButton>,
+    model_seg: Retained<NSSegmentedControl>,
+    search_field: Retained<NSSearchField>,
+    install_btn: Retained<NSButton>,
+    spinner: Retained<NSProgressIndicator>,
+    install_status: Retained<NSTextField>,
+    voice_table: Retained<NSTableView>,
+
+    cfg: RefCell<Config>,
+    selected_model: Cell<usize>,
+    filtered_voices: RefCell<Vec<String>>,
+    selected_voice: RefCell<Option<String>>,
+    suppress_preview: Cell<bool>,
+    last_selection_change: Cell<Option<Instant>>,
+    downloading: Cell<Option<&'static str>>,
+    download_done: Arc<Mutex<Option<DownloadResult>>>,
+    last_talking: Cell<Option<bool>>,
+    showing_error: Cell<bool>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing rules, and `PopoverController` does not implement Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PopoverState]
+    struct PopoverController;
+
+    unsafe impl NSObjectProtocol for PopoverController {}
+
+    unsafe impl NSControlTextEditingDelegate for PopoverController {}
+
+    unsafe impl NSTableViewDataSource for PopoverController {
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn number_of_rows(&self, _table_view: &NSTableView) -> NSInteger {
+            self.ivars().filtered_voices.borrow().len() as NSInteger
+        }
+    }
+
+    unsafe impl NSTableViewDelegate for PopoverController {
+        #[unsafe(method_id(tableView:viewForTableColumn:row:))]
+        fn view_for_row(
+            &self,
+            table_view: &NSTableView,
+            _table_column: Option<&NSTableColumn>,
+            row: NSInteger,
+        ) -> Option<Retained<NSView>> {
+            self.build_voice_row(table_view, row)
+        }
+
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_did_change(&self, _notification: &NSNotification) {
+            if self.ivars().suppress_preview.get() {
+                return;
+            }
+            let row = self.ivars().voice_table.selectedRow();
+            if row >= 0 {
+                self.ivars().last_selection_change.set(Some(Instant::now()));
+                self.select_voice_at_row(row as usize);
+            }
+        }
+    }
+
+    impl PopoverController {
+        #[unsafe(method(modelChanged:))]
+        fn model_changed(&self, _sender: Option<&AnyObject>) {
+            let idx = self.ivars().model_seg.selectedSegment();
+            if idx < 0 || idx as usize >= MODELS.len() {
+                return;
+            }
+            self.on_model_picked(idx as usize);
+        }
+
+        #[unsafe(method(installModel:))]
+        fn install_model(&self, _sender: Option<&AnyObject>) {
+            self.start_install();
+        }
+
+        #[unsafe(method(filterChanged:))]
+        fn filter_changed(&self, _sender: Option<&AnyObject>) {
+            self.rebuild_voice_table(false);
+        }
+
+        #[unsafe(method(voiceClicked:))]
+        fn voice_clicked(&self, _sender: Option<&AnyObject>) {
+            if self
+                .ivars()
+                .last_selection_change
+                .get()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
+            {
+                return;
+            }
+            let row = self.ivars().voice_table.clickedRow();
+            if row >= 0 {
+                self.select_voice_at_row(row as usize);
+            }
+        }
+
+        #[unsafe(method(playOrStop:))]
+        fn play_or_stop(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().shared.is_talking() {
+                self.ivars().shared.stop();
+                self.refresh_live_state();
+            } else {
+                self.play_current_demo();
+            }
+        }
+
+        #[unsafe(method(openSetup:))]
+        fn open_setup(&self, _sender: Option<&AnyObject>) {
+            self.ivars().popover.close();
+            self.ivars().shared.request_ui();
+        }
+
+        #[unsafe(method(quit:))]
+        fn quit(&self, _sender: Option<&AnyObject>) {
+            self.ivars().popover.close();
+            self.ivars().shared.quit();
+        }
+    }
+);
+
+impl PopoverController {
+    fn build_voice_row(
+        &self,
+        table_view: &NSTableView,
+        row: NSInteger,
+    ) -> Option<Retained<NSView>> {
+        let voices = self.ivars().filtered_voices.borrow();
+        let voice = voices.get(usize::try_from(row).ok()?)?;
+        let model = self.current_model();
+        let text = voice_row_label(model, voice);
+        let mtm = self.mtm();
+        let ident = NSString::from_str("PopVoiceCell");
+        let cell: Retained<NSTableCellView> = unsafe {
+            table_view
+                .makeViewWithIdentifier_owner(&ident, None)
+                .and_then(|v| v.downcast::<NSTableCellView>().ok())
+        }
+        .unwrap_or_else(|| {
+            let cell = NSTableCellView::initWithFrame(
+                NSTableCellView::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(POP_INNER_W - 8.0, 26.0)),
+            );
+            cell.setIdentifier(Some(&ident));
+            let field = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+            field.setFont(Some(&NSFont::systemFontOfSize(12.5)));
+            field.setFrame(NSRect::new(
+                NSPoint::new(6.0, 4.0),
+                NSSize::new(POP_INNER_W - 22.0, 18.0),
+            ));
+            cell.addSubview(&field);
+            // SAFETY: `field` is a subview of `cell` on the main thread.
+            unsafe { cell.setTextField(Some(&field)) };
+            cell
+        });
+        // SAFETY: reading back the `NSTextField` outlet set above.
+        if let Some(field) = unsafe { cell.textField() } {
+            field.setStringValue(&NSString::from_str(&text));
+            let color = if store::is_installed(model) {
+                NSColor::labelColor()
+            } else {
+                NSColor::secondaryLabelColor()
+            };
+            field.setTextColor(Some(&color));
+        }
+        Some(cell.into_super())
+    }
+
+    fn current_model(&self) -> &'static Model {
+        let idx = self.ivars().selected_model.get().min(MODELS.len() - 1);
+        &MODELS[idx]
+    }
+
+    fn current_voice_name(&self) -> String {
+        let m = self.current_model();
+        self.ivars()
+            .selected_voice
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| m.default_voice().to_string())
+    }
+
+    fn sync_from_disk(&self) {
+        let cfg = Config::load().unwrap_or_default();
+        let model_idx = MODELS
+            .iter()
+            .position(|m| m.id == cfg.model)
+            .unwrap_or_else(|| MODELS.iter().position(|m| m.id == "phonon").unwrap_or(0));
+        let model = &MODELS[model_idx];
+        let voice = cfg
+            .voice
+            .clone()
+            .filter(|v| model.voice_index(v).is_ok())
+            .unwrap_or_else(|| model.default_voice().to_string());
+
+        *self.ivars().cfg.borrow_mut() = cfg;
+        self.ivars().selected_model.set(model_idx);
+        *self.ivars().selected_voice.borrow_mut() = Some(voice);
+        self.ivars()
+            .model_seg
+            .setSelectedSegment(model_idx as NSInteger);
+        self.ivars()
+            .search_field
+            .setStringValue(&NSString::from_str(""));
+        self.ivars().showing_error.set(false);
+        self.ivars().last_talking.set(None);
+
+        self.refresh_model_bar();
+        self.rebuild_voice_table(true);
+        self.refresh_live_state();
+    }
+
+    fn refresh_model_bar(&self) {
+        let s = self.ivars();
+        let m = self.current_model();
+        let installed = store::is_installed(m);
+        let downloading = s.downloading.get();
+
+        if let Some(dl_id) = downloading {
+            s.search_field.setHidden(true);
+            s.install_btn.setHidden(true);
+            unsafe { s.spinner.startAnimation(None) };
+            s.install_status.setHidden(false);
+            s.install_status
+                .setFrame(pop_rect(POP_PAD + 22.0, 79.0, POP_INNER_W - 22.0, 18.0));
+            s.install_status
+                .setTextColor(Some(&NSColor::secondaryLabelColor()));
+            s.install_status
+                .setStringValue(&NSString::from_str(&format!("Downloading {dl_id}…")));
+        } else if installed {
+            s.search_field.setHidden(false);
+            s.install_btn.setHidden(true);
+            unsafe { s.spinner.stopAnimation(None) };
+            s.install_status.setHidden(true);
+        } else {
+            s.search_field.setHidden(true);
+            s.install_btn.setHidden(false);
+            s.install_btn.setEnabled(true);
+            s.install_btn.setTitle(&NSString::from_str(&format!(
+                "Install {} ({} MB)",
+                m.id, m.size_mb
+            )));
+            unsafe { s.spinner.stopAnimation(None) };
+            s.install_status.setHidden(false);
+            s.install_status
+                .setFrame(pop_rect(POP_PAD + 178.0, 79.0, POP_INNER_W - 178.0, 18.0));
+            s.install_status
+                .setTextColor(Some(&NSColor::secondaryLabelColor()));
+            s.install_status
+                .setStringValue(&NSString::from_str("Not installed"));
+        }
+
+        s.voice_table.setEnabled(installed);
+        s.play_stop_btn
+            .setEnabled(installed || s.shared.is_talking());
+        self.update_header_summary();
+    }
+
+    fn update_header_summary(&self) {
+        let s = self.ivars();
+        if s.showing_error.get() {
+            return;
+        }
+        if s.shared.is_talking() {
+            s.status_label
+                .setTextColor(Some(&NSColor::systemGreenColor()));
+            s.status_label
+                .setStringValue(&NSString::from_str("Speaking…"));
+        } else {
+            let summary = popover_header_summary(self.current_model(), &self.current_voice_name());
+            s.status_label
+                .setTextColor(Some(&NSColor::secondaryLabelColor()));
+            s.status_label.setStringValue(&NSString::from_str(&summary));
+        }
+    }
+
+    fn rebuild_voice_table(&self, scroll_to_selection: bool) {
+        let s = self.ivars();
+        let m = self.current_model();
+        let query = s.search_field.stringValue().to_string();
+        let all = m.voice_names();
+        let filtered = filter_voices(m, &all, &query);
+        let active = s.selected_voice.borrow().clone();
+        let target_row = active
+            .as_deref()
+            .and_then(|v| filtered.iter().position(|item| item == v));
+
+        *s.filtered_voices.borrow_mut() = filtered;
+        s.suppress_preview.set(true);
+        s.voice_table.reloadData();
+        if let Some(row) = target_row {
+            let idx = NSIndexSet::indexSetWithIndex(row);
+            s.voice_table
+                .selectRowIndexes_byExtendingSelection(&idx, false);
+            if scroll_to_selection {
+                s.voice_table.scrollRowToVisible(row as NSInteger);
+            }
+        }
+        s.suppress_preview.set(false);
+    }
+
+    fn on_model_picked(&self, idx: usize) {
+        let s = self.ivars();
+        s.selected_model.set(idx);
+        s.showing_error.set(false);
+        let m = self.current_model();
+        s.search_field.setStringValue(&NSString::from_str(""));
+
+        if store::is_installed(m) {
+            let voice = {
+                let mut cfg = s.cfg.borrow_mut();
+                let v = apply_model_selection(&mut cfg, m);
+                if let Err(e) = cfg.save() {
+                    self.show_error(&format!("{e:#}"));
+                }
+                v
+            };
+            *s.selected_voice.borrow_mut() = Some(voice);
+            self.refresh_model_bar();
+            self.rebuild_voice_table(true);
+            self.play_current_demo();
+        } else {
+            *s.selected_voice.borrow_mut() = Some(m.default_voice().to_string());
+            self.refresh_model_bar();
+            self.rebuild_voice_table(true);
+        }
+    }
+
+    fn select_voice_at_row(&self, row: usize) {
+        let voice = {
+            let list = self.ivars().filtered_voices.borrow();
+            match list.get(row) {
+                Some(v) => v.clone(),
+                None => return,
+            }
+        };
+        let m = self.current_model();
+        if !store::is_installed(m) {
+            return;
+        }
+        {
+            let mut cfg = self.ivars().cfg.borrow_mut();
+            if let Err(e) = apply_voice_selection(&mut cfg, m, &voice).and_then(|()| cfg.save()) {
+                self.show_error(&format!("{e:#}"));
+                return;
+            }
+        }
+        *self.ivars().selected_voice.borrow_mut() = Some(voice);
+        self.update_header_summary();
+        self.play_current_demo();
+    }
+
+    fn play_current_demo(&self) {
+        let s = self.ivars();
+        let m = self.current_model();
+        if !store::is_installed(m) {
+            return;
+        }
+        let voice = self.current_voice_name();
+        let speed = s.cfg.borrow().speed;
+        let text = demo_text(m.id, &voice);
+        s.showing_error.set(false);
+        if let Err(e) = s
+            .shared
+            .say_with(text, Some(voice), Some(speed), Some(m.id.to_string()))
+        {
+            self.show_error(&format!("{e:#}"));
+        } else {
+            s.last_talking.set(None);
+            self.refresh_live_state();
+        }
+    }
+
+    fn start_install(&self) {
+        let s = self.ivars();
+        if s.downloading.get().is_some() {
+            return;
+        }
+        let m = self.current_model();
+        if store::is_installed(m) {
+            return;
+        }
+        s.downloading.set(Some(m.id));
+        s.showing_error.set(false);
+        self.refresh_model_bar();
+        let slot = s.download_done.clone();
+        std::thread::spawn(move || {
+            let result = store::install(m).map(|_| ()).map_err(|e| format!("{e:#}"));
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(DownloadResult {
+                    model_id: m.id,
+                    result,
+                });
+            }
+        });
+    }
+
+    fn show_error(&self, msg: &str) {
+        let s = self.ivars();
+        s.showing_error.set(true);
+        s.status_label
+            .setTextColor(Some(&NSColor::systemRedColor()));
+        s.status_label.setStringValue(&NSString::from_str(msg));
+    }
+
+    fn poll(&self) {
+        let s = self.ivars();
+        if let Some(done) = s.download_done.lock().ok().and_then(|mut g| g.take()) {
+            s.downloading.set(None);
+            match done.result {
+                Ok(()) => {
+                    if let Some(idx) = MODELS.iter().position(|m| m.id == done.model_id) {
+                        s.selected_model.set(idx);
+                        s.model_seg.setSelectedSegment(idx as NSInteger);
+                        let m = &MODELS[idx];
+                        let voice = {
+                            let mut cfg = s.cfg.borrow_mut();
+                            let v = apply_model_selection(&mut cfg, m);
+                            if let Err(e) = cfg.save() {
+                                self.show_error(&format!("{e:#}"));
+                            }
+                            v
+                        };
+                        *s.selected_voice.borrow_mut() = Some(voice);
+                        self.refresh_model_bar();
+                        self.rebuild_voice_table(true);
+                        self.play_current_demo();
+                    }
+                }
+                Err(err) => {
+                    self.refresh_model_bar();
+                    self.show_error(&err);
+                }
+            }
+        }
+
+        if s.popover.isShown() {
+            self.refresh_live_state();
+        }
+    }
+
+    fn refresh_live_state(&self) {
+        let s = self.ivars();
+        if let Some(err) = s.shared.take_error() {
+            self.show_error(&err);
+        }
+        let talking = s.shared.is_talking();
+        if s.last_talking.replace(Some(talking)) != Some(talking) {
+            let (symbol, tip) = if talking {
+                ("stop.circle.fill", "Stop speaking")
+            } else {
+                ("play.circle", "Replay voice demo")
+            };
+            let tip_s = NSString::from_str(tip);
+            let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(symbol),
+                Some(&tip_s),
+            );
+            if let Some(img) = &img {
+                img.setTemplate(true);
+            }
+            s.play_stop_btn.setImage(img.as_deref());
+            s.play_stop_btn.setToolTip(Some(&tip_s));
+            s.play_stop_btn
+                .setEnabled(talking || store::is_installed(self.current_model()));
+            self.update_header_summary();
+        }
+    }
+}
+
+/// Modern minimal frosted-glass popover attached directly to the macOS menu bar icon.
+pub struct MenuPopover {
+    controller: Retained<PopoverController>,
+    _view_controller: Retained<NSViewController>,
+}
+
+impl Drop for MenuPopover {
+    fn drop(&mut self) {
+        let s = self.controller.ivars();
+        unsafe {
+            s.voice_table.setDataSource(None);
+            s.voice_table.setDelegate(None);
+        }
+    }
+}
+
+impl MenuPopover {
+    pub fn new(mtm: MainThreadMarker, shared: Arc<Shared>) -> Self {
+        install_standard_menu(mtm, false);
+
+        // Let NSPopover draw its own native frosted glass across both the arrow and body.
+        let root = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(POP_W, POP_H)),
+        );
+
+        let title = NSTextField::labelWithString(&NSString::from_str("vox"), mtm);
+        title.setFont(Some(&NSFont::boldSystemFontOfSize(13.5)));
+        title.setFrame(pop_rect(POP_PAD, 14.0, 34.0, 18.0));
+        root.addSubview(&title);
+
+        let status_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        status_label.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        status_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        status_label.setFrame(pop_rect(POP_PAD + 34.0, 15.0, POP_INNER_W - 62.0, 16.0));
+        root.addSubview(&status_label);
+
+        let play_icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("play.circle"),
+            Some(&NSString::from_str("Replay voice demo")),
+        );
+        if let Some(img) = &play_icon {
+            img.setTemplate(true);
+        }
+        let play_stop_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(""),
+                None,
+                Some(sel!(playOrStop:)),
+                mtm,
+            )
+        };
+        play_stop_btn.setBordered(false);
+        play_stop_btn.setImage(play_icon.as_deref());
+        play_stop_btn.setFrame(pop_rect(POP_W - POP_PAD - 24.0, 11.0, 24.0, 24.0));
+        root.addSubview(&play_stop_btn);
+
+        let model_seg = NSSegmentedControl::initWithFrame(
+            NSSegmentedControl::alloc(mtm),
+            pop_rect(POP_PAD, 42.0, POP_INNER_W, 26.0),
+        );
+        model_seg.setSegmentCount(MODELS.len() as NSInteger);
+        for (i, m) in MODELS.iter().enumerate() {
+            model_seg
+                .setLabel_forSegment(&NSString::from_str(&model_short_label(m)), i as NSInteger);
+        }
+        model_seg.setTrackingMode(NSSegmentSwitchTracking::SelectOne);
+        model_seg.setSegmentStyle(NSSegmentStyle::Automatic);
+        model_seg.setSegmentDistribution(NSSegmentDistribution::FillEqually);
+        root.addSubview(&model_seg);
+
+        let search_field = NSSearchField::initWithFrame(
+            NSSearchField::alloc(mtm),
+            pop_rect(POP_PAD, 76.0, POP_INNER_W, 24.0),
+        );
+        search_field.setPlaceholderString(Some(&NSString::from_str("Filter voices…")));
+        search_field.setSendsSearchStringImmediately(true);
+        root.addSubview(&search_field);
+
+        let install_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Install"),
+                None,
+                Some(sel!(installModel:)),
+                mtm,
+            )
+        };
+        install_btn.setBezelStyle(NSBezelStyle::Push);
+        install_btn.setControlSize(NSControlSize::Small);
+        install_btn.setFrame(pop_rect(POP_PAD, 76.0, 172.0, 24.0));
+        install_btn.setHidden(true);
+        root.addSubview(&install_btn);
+
+        let spinner = NSProgressIndicator::initWithFrame(
+            NSProgressIndicator::alloc(mtm),
+            pop_rect(POP_PAD, 80.0, 16.0, 16.0),
+        );
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Small);
+        spinner.setIndeterminate(true);
+        spinner.setDisplayedWhenStopped(false);
+        root.addSubview(&spinner);
+
+        let install_status = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        install_status.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        install_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        install_status.setFrame(pop_rect(POP_PAD + 22.0, 79.0, POP_INNER_W - 22.0, 18.0));
+        install_status.setHidden(true);
+        root.addSubview(&install_status);
+
+        // Inset table adds 10pt horizontal padding around rounded row pills, so expand the
+        // scroll view by 10pt on each side to align the pill edges flush with the controls above.
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            pop_rect(POP_PAD - 10.0, 108.0, POP_INNER_W + 20.0, 224.0),
+        );
+        scroll.setDrawsBackground(false);
+        scroll.setBorderType(NSBorderType::NoBorder);
+        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+
+        let voice_table = NSTableView::initWithFrame(
+            NSTableView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(POP_INNER_W + 20.0, 224.0),
+            ),
+        );
+        let col = NSTableColumn::initWithIdentifier(
+            NSTableColumn::alloc(mtm),
+            &NSString::from_str("pop_voice"),
+        );
+        col.setWidth(POP_INNER_W - 4.0);
+        col.setEditable(false);
+        voice_table.addTableColumn(&col);
+        voice_table.setHeaderView(None);
+        voice_table.setRowHeight(26.0);
+        voice_table.setStyle(NSTableViewStyle::Inset);
+        voice_table.setBackgroundColor(&NSColor::clearColor());
+        voice_table.setUsesAlternatingRowBackgroundColors(false);
+        voice_table.setAllowsMultipleSelection(false);
+        voice_table.setAllowsColumnSelection(false);
+        scroll.setDocumentView(Some(&voice_table));
+        root.addSubview(&scroll);
+
+        let sep = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            pop_rect(POP_PAD, 340.0, POP_INNER_W, 1.0),
+        );
+        sep.setBoxType(NSBoxType::Separator);
+        root.addSubview(&sep);
+
+        let gear = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("gearshape"),
+            Some(&NSString::from_str("Setup")),
+        );
+        if let Some(img) = &gear {
+            img.setTemplate(true);
+        }
+        let setup_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Setup…"),
+                None,
+                Some(sel!(openSetup:)),
+                mtm,
+            )
+        };
+        setup_btn.setBordered(false);
+        setup_btn.setImage(gear.as_deref());
+        setup_btn.setImagePosition(NSCellImagePosition::ImageLeft);
+        setup_btn.setImageHugsTitle(true);
+        setup_btn.setAlignment(NSTextAlignment::Left);
+        setup_btn.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        setup_btn.setFrame(pop_rect(POP_PAD, 350.0, 96.0, 26.0));
+        root.addSubview(&setup_btn);
+
+        let quit_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Quit"),
+                None,
+                Some(sel!(quit:)),
+                mtm,
+            )
+        };
+        quit_btn.setBordered(false);
+        quit_btn.setAlignment(NSTextAlignment::Right);
+        quit_btn.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        quit_btn.setFrame(pop_rect(POP_W - POP_PAD - 44.0, 350.0, 44.0, 26.0));
+        root.addSubview(&quit_btn);
+
+        let view_controller = NSViewController::new(mtm);
+        view_controller.setView(&root);
+
+        let popover = NSPopover::new(mtm);
+        popover.setBehavior(NSPopoverBehavior::Transient);
+        popover.setAnimates(true);
+        popover.setContentSize(NSSize::new(POP_W, POP_H));
+        popover.setContentViewController(Some(&view_controller));
+
+        let controller = PopoverController::alloc(mtm).set_ivars(PopoverState {
+            shared,
+            popover: popover.clone(),
+            status_label,
+            play_stop_btn: play_stop_btn.clone(),
+            model_seg: model_seg.clone(),
+            search_field: search_field.clone(),
+            install_btn: install_btn.clone(),
+            spinner,
+            install_status,
+            voice_table: voice_table.clone(),
+            cfg: RefCell::new(Config::default()),
+            selected_model: Cell::new(0),
+            filtered_voices: RefCell::new(Vec::new()),
+            selected_voice: RefCell::new(None),
+            suppress_preview: Cell::new(false),
+            last_selection_change: Cell::new(None),
+            downloading: Cell::new(None),
+            download_done: Arc::new(Mutex::new(None)),
+            last_talking: Cell::new(None),
+            showing_error: Cell::new(false),
+        });
+        // SAFETY: plain NSObject initialiser.
+        let controller: Retained<PopoverController> = unsafe { msg_send![super(controller), init] };
+
+        // SAFETY: `controller` implements every action and protocol and outlives the controls.
+        unsafe {
+            let target: &AnyObject = &controller;
+            play_stop_btn.setTarget(Some(target));
+            model_seg.setTarget(Some(target));
+            model_seg.setAction(Some(sel!(modelChanged:)));
+            search_field.setTarget(Some(target));
+            search_field.setAction(Some(sel!(filterChanged:)));
+            install_btn.setTarget(Some(target));
+            voice_table.setDataSource(Some(ProtocolObject::from_ref(&*controller)));
+            voice_table.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+            voice_table.setTarget(Some(target));
+            voice_table.setAction(Some(sel!(voiceClicked:)));
+            setup_btn.setTarget(Some(target));
+            quit_btn.setTarget(Some(target));
+        }
+
+        Self {
+            controller,
+            _view_controller: view_controller,
+        }
+    }
+
+    pub fn toggle(&self, anchor: &NSView) {
+        let popover = &self.controller.ivars().popover;
+        if popover.isShown() {
+            popover.close();
+            return;
+        }
+        self.controller.sync_from_disk();
+        NSApplication::sharedApplication(self.controller.mtm()).activate();
+        NSRunningApplication::currentApplication()
+            .activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+        popover.showRelativeToRect_ofView_preferredEdge(anchor.bounds(), anchor, NSRectEdge::MinY);
+    }
+
+    pub fn close(&self) {
+        let popover = &self.controller.ivars().popover;
+        if popover.isShown() {
+            popover.close();
+        }
+    }
+
+    pub fn poll(&self) {
+        self.controller.poll();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1321,5 +2093,14 @@ mod tests {
         );
         cfg.hotkey_stop = "".into();
         assert_eq!(format_hotkeys(&cfg), "Speak: ctrl+alt+s  ·  Stop: off");
+    }
+
+    #[test]
+    fn model_short_label_and_popover_summary_format_cleanly() {
+        let phonon = catalog::find("phonon").unwrap();
+        let kokoro = catalog::find("kokoro").unwrap();
+        assert_eq!(model_short_label(phonon), "Phonon");
+        assert_eq!(model_short_label(kokoro), "Kokoro");
+        assert_eq!(popover_header_summary(phonon, "Zoey"), "Phonon · Zoey");
     }
 }
