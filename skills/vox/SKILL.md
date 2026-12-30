@@ -30,16 +30,16 @@ vox stop                              # stop current speech
 
 ```bash
 vox models                          # catalog, size, installed, default
-vox install supertonic              # download from the k2-fsa sherpa-onnx release
-vox try kitten-mini                 # download if needed, speak a test line, print timing
+vox install kokoro                  # download from the k2-fsa sherpa-onnx release
+vox try supertonic                  # download if needed, speak a test line, print timing
 vox use kokoro -v af_bella -s 1.1   # set default model, voice, speed (daemon picks it up)
 vox use                             # in a terminal: pick the model and voice from a list
 vox voices [model]                  # voice names and ids
-vox remove kokoro-int8
+vox remove supertonic
 vox status                          # config, daemon state, paths
 ```
 
-Catalog ids: `phonon` (default; Gradium Phonon 31M, English, fastest, voices `default`, `Zoey`, `Hugh`, `Easton`, ... from `vox voices phonon`; `-s` changes its rate only a little), `kokoro` (54 voices in 9 languages), `kokoro-int8`, `kitten-nano`, `kitten-mini`, `piper-lessac`, `piper-ryan`, `supertonic` (44.1 kHz, numbered voices 0-9, English only in vox), `breeze` (Breeze TTS 2 through `mlx-audio`, voices `woman` and `man`, 7.6 GB, needs `uv` and about 10 GB memory, about real time, ignores `-s`, research and non-commercial use only). A voice can be a name or its number from `vox voices`. Every download is checked against a pinned SHA-256. `vox install <id>` also makes that model the default when the current default is not installed. The first letter of a Kokoro voice picks the pronunciation language: `a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese (Japanese and Chinese use eSpeak, so they are rougher than upstream Kokoro). Models live in `~/Library/Application Support/vox/models`; config is `config.json` next to them.
+Catalog ids: `phonon` (default; Gradium Phonon 31M, English, fastest, voices `default`, `Zoey`, `Hugh`, `Easton`, ... from `vox voices phonon`; `-s` changes its rate only a little), `kokoro` (54 voices in 9 languages), `supertonic` (44.1 kHz, numbered voices 0-9, English only in vox). A voice can be a name or its number from `vox voices`. Every download is checked against a pinned SHA-256. `vox install <id>` also makes that model the default when the current default is not installed. The first letter of a Kokoro voice picks the pronunciation language: `a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese (Japanese and Chinese use eSpeak, so they are rougher than upstream Kokoro). Models live in `~/Library/Application Support/vox/models`; config is `config.json` next to them.
 
 ## Hotkey and other apps
 
@@ -67,7 +67,6 @@ Log: `~/Library/Application Support/vox/daemon.log`. Without the daemon, `vox sa
 - `vox say --selection` and the speak hotkey press Cmd+C; the process that does it needs Accessibility access, otherwise it fails with a clear error. The clipboard is put back afterwards, with every type (text, images, files); with no selection nothing is spoken.
 - If a hotkey does nothing, another app may own the same keys: check `vox status` and `daemon.log` for `cannot register`, then pick other keys with `vox hotkeys`.
 - After editing this skill in the repository, run `vox skill install` again (the text is built into the binary), then `/reload` in Pi.
-- `kokoro-int8` is about 4x slower than `kokoro` on Apple CPUs (measured on an M4 Pro); prefer `kokoro`.
 - If the daemon is not running, check `daemon.log`: it does not start when the default model is missing. Run `vox use` to pick an installed one, then `vox daemon install`.
 - Exit code 1 with `unknown voice` or `not installed` means fix the argument or run `vox install <id>`; do not retry the same call.
 

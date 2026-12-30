@@ -78,40 +78,29 @@ vox status
 |----|------|-------|
 | `phonon` | 69 MB | default; [Gradium Phonon 31M](https://huggingface.co/gradium/phonon-31m-en), English, 31 voices (`default` plus the US and UK voices of `gradium/phonon-voices`), fastest |
 | `kokoro` | 334 MB | 54 voices in 9 languages |
-| `kokoro-int8` | 126 MB | smaller, about 4x slower on Apple CPUs |
-| `kitten-nano` | 30 MB | 8 English voices |
-| `kitten-mini` | 64 MB | 8 English voices |
-| `piper-lessac` | 20 MB | one voice, fastest; research use only |
-| `piper-ryan` | 33 MB | one male voice; non-commercial use only |
 | `supertonic` | 123 MB | 44.1 kHz, 10 numbered voices, English only in vox |
-| `breeze` | 7630 MB | [Breeze TTS 2](https://huggingface.co/BreezeBlue/Breeze-TTS-2) MLX, voices `woman`, `man`; research and non-commercial use only |
 
-Every model file is checked against a SHA-256 pinned in `src/catalog.rs`, `src/phonon.rs` or `src/breeze.rs`, and a model counts as installed only after it is fully unpacked. A voice can be a name or its number from `vox voices`. `vox install <id>` also makes that model the default when the current default is not installed.
-
-`breeze` needs Apple Silicon, [`uv`](https://docs.astral.sh/uv/) (`brew install uv`) and about 10 GB of memory. It runs `mlx-audio` in a Python worker, ignores `--speed`, and generates at about real time, so long text can have gaps. Each voice is designed once, then cloned from that clip.
+Every model file is checked against a SHA-256 pinned in `src/catalog.rs` or `src/phonon.rs`, and a model counts as installed only after it is fully unpacked. A voice can be a name or its number from `vox voices`. `vox install <id>` also makes that model the default when the current default is not installed.
 
 Phonon runs through the [`ptts`](https://crates.io/crates/ptts) crate (q8 weights on the CPU), not sherpa-onnx. `vox install phonon` downloads pinned files from Hugging Face. Its speed setting is the model's `duration_delta`, which changes the rate less than other models: `-s 1.5` made one sentence about 10% shorter.
 
 The first letter of a Kokoro voice sets the pronunciation language (`a` US English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Brazilian Portuguese, `j` Japanese, `z` Chinese), the same mapping as upstream Kokoro. Japanese and Chinese go through eSpeak here, not misaki, so they are rougher.
 
-To add a model, add an entry to `MODELS` in `src/catalog.rs` with the release archive name and its SHA-256 (the `digest` of the asset in `gh api repos/k2-fsa/sherpa-onnx/releases/tags/tts-models`). Kokoro, Kitten, Piper (VITS) and Supertonic layouts are supported.
+To add a model, add an entry to `MODELS` in `src/catalog.rs` with the release archive name and its SHA-256 (the `digest` of the asset in `gh api repos/k2-fsa/sherpa-onnx/releases/tags/tts-models`). Kokoro and Supertonic layouts are supported.
 
 ## Measured on an M4 Pro (`vox try`, one sentence, cold process)
 
 | model | load | first audio | speed |
 |-------|------|-------------|-------|
 | kokoro | 0.31 s | 0.22 s | 7x real time |
-| piper-lessac | 0.49 s | 0.14 s | 9x |
 | supertonic | 0.24 s | 0.27 s | 8x |
-| kitten-nano | 0.25 s | 0.42 s | 5x |
-| kitten-mini | 0.23 s | 0.55 s | 3x |
 | phonon | 0.02 s | 0.03 s | 33x |
 
 With the daemon running, `vox say --no-wait` returns after about 0.3 s, when the first sentence is queued.
 
 ## Privacy
 
-Speech is generated on your Mac. vox has no telemetry, and it never sends your text anywhere. It uses the network only to build and to download the models you ask for (GitHub and Hugging Face; `breeze` also fetches Python packages through `uv`). vox's own error messages give the length of a sentence, not its text, but an engine library can print its own warnings to the daemon log.
+Speech is generated on your Mac. vox has no telemetry, and it never sends your text anywhere. It uses the network only to build and to download the models you ask for (GitHub and Hugging Face). vox's own error messages give the length of a sentence, not its text, but an engine library can print its own warnings to the daemon log.
 
 ## What is read aloud
 

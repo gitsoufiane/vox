@@ -67,10 +67,29 @@ impl Config {
 
     pub fn load() -> Result<Self> {
         match fs::read_to_string(Self::path()) {
-            Ok(s) => serde_json::from_str(&s).context("config.json is not valid"),
+            Ok(s) => serde_json::from_str::<Self>(&s)
+                .map(Self::without_removed_model)
+                .context("config.json is not valid"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).context("cannot read config.json"),
         }
+    }
+
+    /// vox 0.5 and older offered more models; a default that is gone becomes the standard one.
+    fn without_removed_model(mut self) -> Self {
+        const REMOVED: &[&str] = &[
+            "kokoro-int8",
+            "kitten-nano",
+            "kitten-mini",
+            "piper-lessac",
+            "piper-ryan",
+            "breeze",
+        ];
+        if REMOVED.contains(&self.model.as_str()) {
+            self.model = Self::default().model;
+            self.voice = None;
+        }
+        self
     }
 
     pub fn save(&self) -> Result<()> {
@@ -111,11 +130,6 @@ pub fn install(m: &Model) -> Result<PathBuf> {
     if m.family == crate::catalog::Family::Phonon {
         eprintln!("downloading {} (~{} MB) from Hugging Face", m.id, m.size_mb);
         crate::phonon::download(&staging.join(m.archive))?;
-        return finish_install(m.archive, &staging, &dest);
-    }
-    if m.family == crate::catalog::Family::Breeze {
-        eprintln!("downloading {} (~{} MB) from Hugging Face", m.id, m.size_mb);
-        crate::breeze::download(&staging.join(m.archive))?;
         return finish_install(m.archive, &staging, &dest);
     }
     eprintln!("downloading {} (~{} MB) from {}", m.id, m.size_mb, m.url());
@@ -267,6 +281,24 @@ mod tests {
         assert!(format!("{err:#}").contains("SHA-256 mismatch"));
         assert!(!bad.exists(), "a tampered file must not stay on disk");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_removed_default_model_becomes_the_standard_one() {
+        let load = |model: &str| {
+            Config {
+                model: model.into(),
+                voice: Some("x".into()),
+                ..Config::default()
+            }
+            .without_removed_model()
+        };
+        assert_eq!(
+            (load("breeze").model, load("breeze").voice),
+            ("phonon".into(), None)
+        );
+        assert_eq!(load("kokoro").voice.as_deref(), Some("x"));
+        assert_eq!(load("typo").model, "typo", "a typo still gets an error");
     }
 
     #[test]

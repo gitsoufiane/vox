@@ -16,7 +16,6 @@ pub struct Engine {
 enum Backend {
     Sherpa { tts: OfflineTts, lang: String },
     Phonon(crate::phonon::Phonon),
-    Breeze(crate::breeze::Breeze),
 }
 
 pub struct Request<'a> {
@@ -43,14 +42,6 @@ impl Engine {
                 backend: Backend::Phonon(p),
             });
         }
-        if model.family == Family::Breeze {
-            let b = crate::breeze::Breeze::load(&dir)
-                .with_context(|| format!("Breeze could not load {}", dir.display()))?;
-            return Ok(Self {
-                model,
-                backend: Backend::Breeze(b),
-            });
-        }
         let cfg = OfflineTtsConfig {
             model: model.engine_config(&dir, threads),
             ..Default::default()
@@ -71,7 +62,6 @@ impl Engine {
         match &self.backend {
             Backend::Sherpa { tts, .. } => tts.sample_rate() as u32,
             Backend::Phonon(p) => p.sample_rate(),
-            Backend::Breeze(_) => crate::breeze::SAMPLE_RATE,
         }
     }
 
@@ -86,14 +76,8 @@ impl Engine {
     ) -> Result<()> {
         let model = self.model;
         let mut pacer = Pacer::new(self.sample_rate(), req.speed);
-        match &mut self.backend {
-            Backend::Phonon(p) => p.set_speed(req.speed)?,
-            // shortcut: mlx-audio's Breeze has no speed control, so `speed` only scales the
-            // pauses; add time stretching if a user needs it.
-            Backend::Breeze(_) if req.speed != 1.0 => {
-                eprintln!("vox: breeze ignores speed {}", req.speed)
-            }
-            _ => {}
+        if let Backend::Phonon(p) = &mut self.backend {
+            p.set_speed(req.speed)?;
         }
         let rate_sink = &mut sink;
         speak(
@@ -111,13 +95,6 @@ impl Engine {
                             paced(s)
                         })
                     }
-                    Backend::Breeze(b) => b.synth(
-                        sentence,
-                        model.voice_index(voice)?,
-                        cancel,
-                        epoch,
-                        &mut |s| paced(s),
-                    ),
                     Backend::Sherpa { tts, lang } => {
                         let one = Request {
                             text: sentence,

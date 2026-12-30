@@ -2,8 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use sherpa_onnx::{
-    OfflineTtsKittenModelConfig, OfflineTtsKokoroModelConfig, OfflineTtsModelConfig,
-    OfflineTtsSupertonicModelConfig, OfflineTtsVitsModelConfig,
+    OfflineTtsKokoroModelConfig, OfflineTtsModelConfig, OfflineTtsSupertonicModelConfig,
 };
 
 const RELEASE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models";
@@ -11,13 +10,9 @@ const RELEASE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/downlo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Kokoro,
-    Kitten,
-    Piper,
     Supertonic,
     /// Gradium Phonon through the `ptts` crate, files from Hugging Face (see `phonon.rs`).
     Phonon,
-    /// Breeze TTS 2 through `mlx-audio` in a Python worker (see `breeze.rs`).
-    Breeze,
 }
 
 pub struct Model {
@@ -28,8 +23,8 @@ pub struct Model {
     pub about: &'static str,
     /// Voice names in speaker-id order. Empty when the model has one voice.
     pub voices: &'static [&'static str],
-    /// SHA-256 of the release archive (GitHub asset digest). Empty for Phonon and Breeze, which
-    /// check each file in their own module; the `tts-models` release assets can be replaced.
+    /// SHA-256 of the release archive (GitHub asset digest). Empty for Phonon, which checks each
+    /// file in `phonon.rs`; the `tts-models` release assets can be replaced.
     pub sha256: &'static str,
 }
 
@@ -60,8 +55,7 @@ impl Model {
         match self.family {
             Family::Kokoro => "af_heart",
             Family::Phonon => "default",
-            Family::Breeze => "woman",
-            _ => self.voices.first().copied().unwrap_or("0"),
+            Family::Supertonic => "0",
         }
     }
 
@@ -86,12 +80,9 @@ impl Model {
         Vec::new()
     }
 
-    /// Kokoro, Kitten and Piper read phonemes; Supertonic reads raw text.
+    /// Kokoro reads phonemes; Supertonic and Phonon read raw text.
     pub fn needs_phonemes(&self) -> bool {
-        !matches!(
-            self.family,
-            Family::Supertonic | Family::Phonon | Family::Breeze
-        )
+        self.family == Family::Kokoro
     }
 
     pub fn engine_config(&self, dir: &Path, threads: i32) -> OfflineTtsModelConfig {
@@ -117,25 +108,6 @@ impl Model {
                     ..Default::default()
                 }
             }
-            Family::Kitten => {
-                m.kitten = OfflineTtsKittenModelConfig {
-                    model: first_onnx().and_then(|n| f(&n)),
-                    voices: f("voices.bin"),
-                    tokens: f("tokens.txt"),
-                    length_scale: 1.0,
-                    ..Default::default()
-                }
-            }
-            Family::Piper => {
-                m.vits = OfflineTtsVitsModelConfig {
-                    model: first_onnx().and_then(|n| f(&n)),
-                    tokens: f("tokens.txt"),
-                    noise_scale: 0.667,
-                    noise_scale_w: 0.8,
-                    length_scale: 1.0,
-                    ..Default::default()
-                }
-            }
             Family::Supertonic => {
                 m.supertonic = OfflineTtsSupertonicModelConfig {
                     duration_predictor: f("duration_predictor.int8.onnx"),
@@ -148,7 +120,6 @@ impl Model {
                 }
             }
             Family::Phonon => unreachable!("Phonon models load through phonon.rs"),
-            Family::Breeze => unreachable!("Breeze models load through breeze.rs"),
         }
         m
     }
@@ -212,18 +183,6 @@ const KOKORO_V1_VOICES: &[&str] = &[
     "em_santa",
 ];
 
-// Order and names from the speaker_names metadata in the model files.
-const KITTEN_V08_VOICES: &[&str] = &[
-    "expr-voice-2-m",
-    "expr-voice-2-f",
-    "expr-voice-3-m",
-    "expr-voice-3-f",
-    "expr-voice-4-m",
-    "expr-voice-4-f",
-    "expr-voice-5-m",
-    "expr-voice-5-f",
-];
-
 pub const MODELS: &[Model] = &[
     Model {
         id: "kokoro",
@@ -233,51 +192,6 @@ pub const MODELS: &[Model] = &[
         about: "Kokoro 82M v1.0, natural voice, 54 voices in 9 languages",
         voices: KOKORO_V1_VOICES,
         sha256: "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4",
-    },
-    Model {
-        id: "kokoro-int8",
-        archive: "kokoro-int8-multi-lang-v1_0",
-        family: Family::Kokoro,
-        size_mb: 126,
-        about: "Kokoro v1.0 int8, smaller download, about 4x slower on Apple CPUs",
-        voices: KOKORO_V1_VOICES,
-        sha256: "72c347230107ef8a31098ec4d468a605244beef5f1ed00db97efa13518800653",
-    },
-    Model {
-        id: "kitten-nano",
-        archive: "kitten-nano-en-v0_8-int8",
-        family: Family::Kitten,
-        size_mb: 30,
-        about: "KittenTTS nano v0.8 int8, tiny, 8 English voices",
-        voices: KITTEN_V08_VOICES,
-        sha256: "6fa5be852612ce761094ba74ee6123b4fc4acfefa79bf64dc63acae4a83af2fd",
-    },
-    Model {
-        id: "kitten-mini",
-        archive: "kitten-mini-en-v0_8",
-        family: Family::Kitten,
-        size_mb: 64,
-        about: "KittenTTS mini v0.8, better than nano, 8 English voices",
-        voices: KITTEN_V08_VOICES,
-        sha256: "518f9b130320f690d5b5476df77bde4215fca67773cda16710318e5081234b9d",
-    },
-    Model {
-        id: "piper-lessac",
-        archive: "vits-piper-en_US-lessac-medium-int8",
-        family: Family::Piper,
-        size_mb: 20,
-        about: "Piper en_US lessac medium int8, smallest, research use only",
-        voices: &[],
-        sha256: "f1c6d0295cf16087b05f80fdca5b44daca5cd78e2c425d419a42ba34929805f9",
-    },
-    Model {
-        id: "piper-ryan",
-        archive: "vits-piper-en_US-ryan-high-int8",
-        family: Family::Piper,
-        size_mb: 33,
-        about: "Piper en_US ryan high int8, one male voice, non-commercial",
-        voices: &[],
-        sha256: "df13fc140db80fd586e98834cad703a8988c1004748daa068dd07a59e502013e",
     },
     Model {
         id: "supertonic",
@@ -295,15 +209,6 @@ pub const MODELS: &[Model] = &[
         size_mb: 69,
         about: "Gradium Phonon 31M, English, 31 voices, fastest (default)",
         voices: crate::phonon::VOICE_NAMES,
-        sha256: "",
-    },
-    Model {
-        id: "breeze",
-        archive: "breeze-tts-2-mlx",
-        family: Family::Breeze,
-        size_mb: 7630,
-        about: "Breeze TTS 2 (MLX), slow, needs uv and 10 GB RAM, non-commercial",
-        voices: crate::breeze::VOICE_NAMES,
         sha256: "",
     },
 ];
@@ -333,7 +238,6 @@ mod tests {
         assert_eq!(find("kokoro").unwrap().voice_names().len(), 54);
         assert_eq!(find("phonon").unwrap().voice_names().len(), 31);
         assert_eq!(find("supertonic").unwrap().voice_names().len(), 10);
-        assert!(find("piper-lessac").unwrap().voice_names().is_empty());
     }
 
     #[test]
@@ -352,8 +256,6 @@ mod tests {
         assert!(find("kokoro").unwrap().voice_index("54").is_err());
         assert_eq!(find("phonon").unwrap().voice_index("3").unwrap(), 3);
         assert!(find("phonon").unwrap().voice_index("31").is_err());
-        assert_eq!(find("piper-lessac").unwrap().voice_index("0").unwrap(), 0);
-        assert!(find("piper-lessac").unwrap().voice_index("1").is_err());
         assert_eq!(find("supertonic").unwrap().voice_index("9").unwrap(), 9);
         assert!(find("supertonic").unwrap().voice_index("10").is_err());
         for m in MODELS {
@@ -363,10 +265,7 @@ mod tests {
 
     #[test]
     fn every_archive_model_has_a_sha256() {
-        for m in MODELS
-            .iter()
-            .filter(|m| !matches!(m.family, Family::Phonon | Family::Breeze))
-        {
+        for m in MODELS.iter().filter(|m| m.family != Family::Phonon) {
             assert_eq!(m.sha256.len(), 64, "{}", m.id);
             assert!(m.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "{}", m.id);
         }
